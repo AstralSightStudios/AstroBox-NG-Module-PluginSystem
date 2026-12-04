@@ -1784,6 +1784,9 @@ impl SocketRegistry {
         }
 
         let mut reader_guard = entry.reader.lock().await;
+        if entry.shared.is_abandoned() {
+            return Err("tcp socket closed".to_string());
+        }
         let prev = std::mem::replace(&mut *reader_guard, TcpReadState::Push);
         let TcpReadState::Pull(pull) = prev else {
             return Err("tcp socket is already in push mode".to_string());
@@ -3814,5 +3817,335 @@ yWmXunO1l5Z521nfZzK1ldtharUGIlbqepXIXOToNOvIYnHdXYtTsNCB";
         reg.close_all();
         assert!(reg.list().tcp_listeners.is_empty());
         assert!(reg.list().udp_sockets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enforces_tcp_stream_quota() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..=MAX_TCP_STREAMS {
+                if let Ok((s, _)) = listener.accept().await {
+                    held.push(s);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(held);
+        });
+
+        let reg = Arc::new(SocketRegistry::new());
+        for _ in 0..MAX_TCP_STREAMS {
+            let plan = plan_tcp_connect(tcp_opts("127.0.0.1", addr.port())).unwrap();
+            reg.tcp_connect_resolved("test".into(), plan, vec![addr], unused_push())
+                .await
+                .unwrap();
+        }
+        assert_eq!(reg.list().tcp_streams.len(), MAX_TCP_STREAMS);
+        let extra = plan_tcp_connect(tcp_opts("127.0.0.1", addr.port())).unwrap();
+        assert!(
+            reg.tcp_connect_resolved("test".into(), extra, vec![addr], unused_push())
+                .await
+                .is_err()
+        );
+
+        reg.close_all();
+        assert!(reg.list().tcp_streams.is_empty());
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_read_until_handles_overlap_and_preserves_buffer_on_max_bytes_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // "AAAB" with delimiter "AAB": overlapping prefix split across two writes
+            s.write_all(b"AA").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            s.write_all(b"AB0123456789").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let reg = Arc::new(SocketRegistry::new());
+        let plan = plan_tcp_connect(tcp_opts("127.0.0.1", addr.port())).unwrap();
+        let info = reg
+            .tcp_connect_resolved("test".into(), plan, vec![addr], unused_push())
+            .await
+            .unwrap();
+
+        let matched = reg
+            .tcp_read_until(info.id, b"AAB".to_vec(), 16, Some(2_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.data, b"AAAB");
+        assert!(!matched.eof);
+
+        // max_bytes=5 找不到 "\n"，返回错误但不得丢失已经读入的 5 字节
+        assert!(
+            reg.tcp_read_until(info.id, b"\n".to_vec(), 5, Some(2_000))
+                .await
+                .is_err()
+        );
+        let rest = reg
+            .tcp_read_exact(info.id, 10, Some(2_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rest.data, b"0123456789");
+
+        // 校验越界参数
+        assert!(reg.tcp_read(info.id, 0, Some(100)).await.is_err());
+        assert!(
+            reg.tcp_write(info.id, vec![0u8; MAX_TCP_WRITE_BYTES + 1], Some(100))
+                .await
+                .is_err()
+        );
+
+        reg.tcp_close(info.id).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_push_enforces_backpressure_and_suppresses_closed_on_plugin_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"AAAA").await.unwrap();
+            s.write_all(b"BBBB").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let reg = Arc::new(SocketRegistry::new());
+        let (push_tx, mut push_rx) = mpsc::unbounded_channel();
+        // 保持一个发送端克隆，避免任务中止后通道直接返回 None 掩盖真正的消息检查
+        let _keep_tx = push_tx.clone();
+        let plan = plan_tcp_connect(bindings::TcpConnectOptions {
+            event_name: Some("bp".into()),
+            push_chunk_size: Some(4),
+            ..tcp_opts("127.0.0.1", addr.port())
+        })
+        .unwrap();
+        let info = reg
+            .tcp_connect_resolved("test".into(), plan, vec![addr], push_tx)
+            .await
+            .unwrap();
+
+        // 收到第一块后先不回 done，第二块绝不能提前送来（严格保序 + 背压）
+        let first = tokio::time::timeout(Duration::from_secs(2), push_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), push_rx.recv())
+                .await
+                .is_err(),
+            "second chunk must wait until first chunk's handler finishes"
+        );
+        let _ = first.done.send(());
+
+        let second = tokio::time::timeout(Duration::from_secs(2), push_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = second.done.send(());
+
+        // 插件自己 close 后不应再推送 tcp-closed
+        reg.tcp_close(info.id).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), push_rx.recv())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_connected_recv_broadcast_multicast_and_close_wakeup() {
+        let reg = Arc::new(SocketRegistry::new());
+        let plan_a = plan_udp_bind(bindings::UdpBindOptions {
+            scope: bindings::UdpBindScope::Loopback,
+            port: 0,
+            ipv6: false,
+            reuse_address: false,
+            event_name: None,
+        })
+        .unwrap();
+        let a = reg
+            .udp_bind("test".into(), plan_a, unused_push())
+            .await
+            .unwrap();
+
+        // 未 connect 时 udp_send / udp_recv 均应报错
+        assert!(reg.udp_send(a.id, b"x".to_vec()).await.is_err());
+        assert!(reg.udp_recv(a.id, Some(50)).await.is_err());
+        // 超大数据报报错
+        assert!(
+            reg.udp_send_to_resolved(
+                a.id,
+                "127.0.0.1:9999".parse().unwrap(),
+                vec![0u8; MAX_UDP_DATAGRAM_BYTES + 1],
+            )
+            .await
+            .is_err()
+        );
+
+        let plan_b = plan_udp_bind(bindings::UdpBindOptions {
+            scope: bindings::UdpBindScope::Loopback,
+            port: 0,
+            ipv6: false,
+            reuse_address: false,
+            event_name: None,
+        })
+        .unwrap();
+        let b = reg
+            .udp_bind("test".into(), plan_b, unused_push())
+            .await
+            .unwrap();
+
+        let addr_a: SocketAddr = format!("{}:{}", a.local_addr.ip, a.local_addr.port)
+            .parse()
+            .unwrap();
+        let addr_b: SocketAddr = format!("{}:{}", b.local_addr.ip, b.local_addr.port)
+            .parse()
+            .unwrap();
+
+        reg.udp_connect_resolved(a.id, addr_b).await.unwrap();
+        reg.udp_connect_resolved(b.id, addr_a).await.unwrap();
+        reg.udp_send(a.id, b"ping-conn".to_vec()).await.unwrap();
+        let got = reg.udp_recv(b.id, Some(2_000)).await.unwrap().unwrap();
+        assert_eq!(got, b"ping-conn");
+
+        // Broadcast 开关与组播校验
+        reg.udp_set_broadcast(a.id, true).unwrap();
+        reg.udp_set_broadcast(a.id, false).unwrap();
+        assert!(reg.udp_join_multicast_v4(a.id, "127.0.0.1", None).is_err());
+        assert!(reg.udp_join_multicast_v6(a.id, "ff02::1", 0).is_err());
+
+        // udp_close 应立即唤醒阻塞中的 udp_recv_from
+        let reg_clone = Arc::clone(&reg);
+        let waiter = tokio::spawn(async move { reg_clone.udp_recv_from(b.id, None).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        reg.udp_close(b.id).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+
+        // tcp_listener_close 应立即唤醒阻塞中的 tcp_accept
+        let lplan = plan_tcp_listen(bindings::TcpListenOptions {
+            port: 0,
+            bind_all_interfaces: false,
+            ipv6: false,
+            backlog: None,
+            event_name: None,
+            connection_event_name: None,
+            push_chunk_size: None,
+            nodelay: false,
+        })
+        .unwrap();
+        let linfo = reg
+            .tcp_listen("test".into(), lplan, unused_push())
+            .await
+            .unwrap();
+        let reg_clone2 = Arc::clone(&reg);
+        let accepter = tokio::spawn(async move {
+            reg_clone2
+                .tcp_accept("test".into(), linfo.id, None, None, None, unused_push())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        reg.tcp_listener_close(linfo.id).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), accepter)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+
+        reg.close_all();
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_tcp_and_udp_work() {
+        // 如果测试宿主机禁用了 IPv6 回环，跳过本条
+        if TcpListener::bind("[::1]:0").await.is_err() {
+            return;
+        }
+        let reg = Arc::new(SocketRegistry::new());
+        let lplan = plan_tcp_listen(bindings::TcpListenOptions {
+            port: 0,
+            bind_all_interfaces: false,
+            ipv6: true,
+            backlog: None,
+            event_name: None,
+            connection_event_name: None,
+            push_chunk_size: None,
+            nodelay: true,
+        })
+        .unwrap();
+        let linfo = reg
+            .tcp_listen("test".into(), lplan, unused_push())
+            .await
+            .unwrap();
+        assert_eq!(linfo.local_addr.ip, "::1");
+
+        let target: SocketAddr = format!("[::1]:{}", linfo.local_addr.port).parse().unwrap();
+        let cplan = plan_tcp_connect(bindings::TcpConnectOptions {
+            host: "[::1]".into(),
+            port: linfo.local_addr.port,
+            ip_version: bindings::IpVersion::V6,
+            ..tcp_opts("::1", linfo.local_addr.port)
+        })
+        .unwrap();
+
+        let (client_res, accept_res) = tokio::join!(
+            reg.tcp_connect_resolved("test".into(), cplan, vec![target], unused_push()),
+            reg.tcp_accept("test".into(), linfo.id, Some(2_000), None, None, unused_push())
+        );
+        let client = client_res.unwrap();
+        let server_conn = accept_res.unwrap().unwrap();
+        reg.tcp_write(client.id, b"v6-ok".to_vec(), None)
+            .await
+            .unwrap();
+        let got = reg
+            .tcp_read_exact(server_conn.id, 5, Some(2_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.data, b"v6-ok");
+
+        // IPv6 UDP
+        let uplan = plan_udp_bind(bindings::UdpBindOptions {
+            scope: bindings::UdpBindScope::Loopback,
+            port: 0,
+            ipv6: true,
+            reuse_address: false,
+            event_name: None,
+        })
+        .unwrap();
+        let u = reg
+            .udp_bind("test".into(), uplan, unused_push())
+            .await
+            .unwrap();
+        assert_eq!(u.local_addr.ip, "::1");
+        reg.udp_set_multicast_loop_v6(u.id, true).unwrap();
+        assert!(reg.udp_set_multicast_loop_v4(u.id, true).is_err());
+
+        let uaddr: SocketAddr = format!("[::1]:{}", u.local_addr.port).parse().unwrap();
+        reg.udp_send_to_resolved(u.id, uaddr, b"udp6".to_vec())
+            .await
+            .unwrap();
+        let pkt = reg.udp_recv_from(u.id, Some(2_000)).await.unwrap().unwrap();
+        assert_eq!(pkt.data, b"udp6");
+        assert_eq!(pkt.sender.ip, "::1");
+
+        reg.close_all();
     }
 }
