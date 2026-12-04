@@ -40,6 +40,7 @@ use crate::v4::bindings_canopusconnect::PsysPluginCanopusconnectExport;
 use crate::v4::bindings_http::PsysPluginHttpExport;
 use crate::v4::bindings_resource_install::PsysPluginResourceInstallExport;
 use crate::v4::http_server::{HttpDispatch, HttpServerRegistry};
+use crate::v4::socket::{SocketDispatch, SocketRegistry};
 use crate::v4::websocket::{WebSocketRegistry, WsDispatch};
 use crate::v4::bindings::astrobox::psys_host_v4::ui as ui_bindings;
 use crate::v4::bindings::exports::astrobox::psys_plugin_v4::event as plugin_event;
@@ -255,6 +256,7 @@ pub(crate) struct PluginRuntimeV4 {
     driver: Mutex<Option<DriverHandle>>,
     http_servers: Arc<HttpServerRegistry>,
     websockets: Arc<WebSocketRegistry>,
+    sockets: Arc<SocketRegistry>,
 }
 
 impl PluginRuntimeV4 {
@@ -294,6 +296,7 @@ impl PluginRuntimeV4 {
             driver: Mutex::new(None),
             http_servers: Arc::new(HttpServerRegistry::new()),
             websockets: Arc::new(WebSocketRegistry::new()),
+            sockets: Arc::new(SocketRegistry::new()),
         })
     }
 
@@ -354,6 +357,7 @@ impl PluginRuntimeV4 {
         generation: u64,
         http_dispatch_tx: mpsc::UnboundedSender<HttpDispatch>,
         ws_dispatch_tx: mpsc::UnboundedSender<WsDispatch>,
+        socket_dispatch_tx: mpsc::UnboundedSender<SocketDispatch>,
     ) -> Result<Store<PluginCtxV4>> {
         let wasi_ctx = self.build_wasi_ctx()?;
         let mut store = Store::new(
@@ -370,6 +374,8 @@ impl PluginRuntimeV4 {
                 http_dispatch_tx,
                 Arc::clone(&self.websockets),
                 ws_dispatch_tx,
+                Arc::clone(&self.sockets),
+                socket_dispatch_tx,
             ),
         );
         store.limiter(|ctx| ctx.store_limits());
@@ -387,10 +393,11 @@ impl PluginRuntimeV4 {
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<V4Command>();
         let (http_tx, mut http_rx) = mpsc::unbounded_channel::<HttpDispatch>();
-        // 推送方式的 WebSocket 消息。通道跟着这一次 run 走：插件换代后旧连接的读任务
-        // 送不进来，只能等 `close_all` 收拾。
+        // 推送方式的 WebSocket 与原始 Socket 消息。通道跟着这一次 run 走：插件换代后旧任务的
+        // 消息送不进来，只能等 `close_all` 收拾。
         let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<WsDispatch>();
-        let mut store = self.create_store(generation, http_tx, ws_tx)?;
+        let (socket_tx, mut socket_rx) = mpsc::unbounded_channel::<SocketDispatch>();
+        let mut store = self.create_store(generation, http_tx, ws_tx, socket_tx)?;
         let linker = self.build_linker()?;
         let component = self.component.clone();
         let plugin_name = self.name.clone();
@@ -485,14 +492,14 @@ impl PluginRuntimeV4 {
                         tokio::select! {
                             command = cmd_rx.recv() => {
                                 let Some(command) = command else { break };
-                                in_flight.push(Either::Left(
+                                in_flight.push(Either::Left(Either::Left(
                                     dispatch(&plugin_name, events, canopus, resource, accessor, command),
-                                ));
+                                )));
                             }
                             request = http_rx.recv() => {
                                 let Some(request) = request else { continue };
                                 match http {
-                                    Some(http) => in_flight.push(Either::Right(Either::Left(
+                                    Some(http) => in_flight.push(Either::Left(Either::Right(
                                         dispatch_http(&plugin_name, http, accessor, request),
                                     ))),
                                     None => {
@@ -506,8 +513,14 @@ impl PluginRuntimeV4 {
                             message = ws_rx.recv() => {
                                 // 发送端在 Store 里，driver 活着它就不会关。
                                 let Some(message) = message else { continue };
-                                in_flight.push(Either::Right(Either::Right(
+                                in_flight.push(Either::Right(Either::Left(
                                     dispatch_ws(&plugin_name, events, accessor, message),
+                                )));
+                            }
+                            message = socket_rx.recv() => {
+                                let Some(message) = message else { continue };
+                                in_flight.push(Either::Right(Either::Right(
+                                    dispatch_socket(&plugin_name, events, accessor, message),
                                 )));
                             }
                             // 只在有在途调用时才 poll，否则 FuturesUnordered 会立刻
@@ -534,10 +547,16 @@ impl PluginRuntimeV4 {
             }
             Ok(Err(err)) => {
                 task.abort();
+                self.sockets.close_all();
+                self.websockets.close_all();
+                self.http_servers.stop_all().await;
                 Err(err)
             }
             Err(_) => {
                 task.abort();
+                self.sockets.close_all();
+                self.websockets.close_all();
+                self.http_servers.stop_all().await;
                 Err(anyhow::anyhow!(
                     "api level 4 driver for plugin '{}' exited before reporting readiness",
                     self.name
@@ -548,6 +567,7 @@ impl PluginRuntimeV4 {
 
     pub(crate) async fn stop(&self) {
         // 先停监听、断开连接，避免插件都停了端口还开着、消息还往已经没了的 driver 里送。
+        self.sockets.close_all();
         self.websockets.close_all();
         self.http_servers.stop_all().await;
 
@@ -627,6 +647,24 @@ async fn dispatch_ws(
         .await
     {
         log::error!("[plugin:{plugin_name}] websocket message handler failed: {err}");
+    }
+    let _ = done.send(());
+}
+
+/// 推送方式的一条原始 Socket 事件：同样作为带 `host: true` 的插件消息交给 `on-event`，
+/// 处理完再放读/监听任务继续下一条。
+async fn dispatch_socket(
+    plugin_name: &str,
+    events: &plugin_event::Guest,
+    accessor: &wasmtime::component::Accessor<PluginCtxV4>,
+    dispatch: SocketDispatch,
+) {
+    let SocketDispatch { message, done } = dispatch;
+    if let Err(err) = events
+        .call_on_event(accessor, plugin_event::EventType::PluginMessage, message)
+        .await
+    {
+        log::error!("[plugin:{plugin_name}] socket event handler failed: {err}");
     }
     let _ = done.send(());
 }

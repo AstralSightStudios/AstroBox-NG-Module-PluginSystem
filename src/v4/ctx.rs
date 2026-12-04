@@ -20,6 +20,7 @@ use wasmtime_wasi_v4::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::plugin::PluginRegisterState;
 use crate::v4::http_server::{HttpDispatch, HttpServerRegistry};
+use crate::v4::socket::{SocketDispatch, SocketRegistry};
 use crate::v4::websocket::{WebSocketRegistry, WsDispatch};
 use tokio::sync::mpsc;
 
@@ -38,9 +39,12 @@ pub struct PluginCtxV4 {
     http_dispatch_tx: mpsc::UnboundedSender<HttpDispatch>,
     websockets: Arc<WebSocketRegistry>,
     ws_dispatch_tx: mpsc::UnboundedSender<WsDispatch>,
+    sockets: Arc<SocketRegistry>,
+    socket_dispatch_tx: mpsc::UnboundedSender<SocketDispatch>,
 }
 
 impl PluginCtxV4 {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         wasi_ctx: WasiCtx,
         app_handle: AppHandle,
@@ -53,6 +57,8 @@ impl PluginCtxV4 {
         http_dispatch_tx: mpsc::UnboundedSender<HttpDispatch>,
         websockets: Arc<WebSocketRegistry>,
         ws_dispatch_tx: mpsc::UnboundedSender<WsDispatch>,
+        sockets: Arc<SocketRegistry>,
+        socket_dispatch_tx: mpsc::UnboundedSender<SocketDispatch>,
     ) -> Self {
         Self {
             table: ResourceTable::new(),
@@ -75,7 +81,17 @@ impl PluginCtxV4 {
             http_dispatch_tx,
             websockets,
             ws_dispatch_tx,
+            sockets,
+            socket_dispatch_tx,
         }
+    }
+
+    pub(crate) fn sockets(&self) -> Arc<SocketRegistry> {
+        Arc::clone(&self.sockets)
+    }
+
+    pub(crate) fn socket_dispatch_tx(&self) -> mpsc::UnboundedSender<SocketDispatch> {
+        self.socket_dispatch_tx.clone()
     }
 
     pub(crate) fn websockets(&self) -> Arc<WebSocketRegistry> {

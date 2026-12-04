@@ -20,6 +20,7 @@ pub(crate) mod os;
 pub(crate) mod provider_callback;
 pub(crate) mod queue;
 pub(crate) mod register;
+pub(crate) mod socket;
 pub(crate) mod thirdpartyapp;
 pub(crate) mod timer;
 pub(crate) mod transport;
