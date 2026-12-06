@@ -78,6 +78,7 @@ wasmtime_v4::component::bindgen!({
         "astrobox:psys-host-v4/mass.send": async | store | trappable,
 
         "astrobox:psys-host-v4/queue.enqueue-install": async | store | trappable,
+        "astrobox:psys-host-v4/queue.enqueue-package": async | store | trappable,
         "astrobox:psys-host-v4/queue.cancel-task": async | store | trappable,
 
         "astrobox:psys-host-v4/websocket.connect": async | store | trappable,

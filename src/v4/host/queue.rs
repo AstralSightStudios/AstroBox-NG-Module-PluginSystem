@@ -28,12 +28,42 @@ const MAX_ICON_URL_CHARS: usize = 2048;
 const MAX_ICON_DATA_URL_BYTES: usize = 256 * 1024;
 const MAX_WATCHFACE_ID_CHARS: usize = 16;
 
-fn resource_label(res_type: &queue::ResourceType) -> &'static str {
+fn package_label(res_type: &queue::PackageType) -> &'static str {
     match res_type {
-        queue::ResourceType::Quickapp => "quickapp",
-        queue::ResourceType::Watchface => "watchface",
-        queue::ResourceType::Firmware => "firmware",
+        queue::PackageType::Quickapp => "quickapp",
+        queue::PackageType::Watchface => "watchface",
+        queue::PackageType::Firmware => "firmware",
+        queue::PackageType::Canopus => "canopus",
+        queue::PackageType::ResPack => "res_pack",
     }
+}
+
+impl From<queue::ResourceType> for queue::PackageType {
+    fn from(res_type: queue::ResourceType) -> Self {
+        match res_type {
+            queue::ResourceType::Quickapp => Self::Quickapp,
+            queue::ResourceType::Watchface => Self::Watchface,
+            queue::ResourceType::Firmware => Self::Firmware,
+        }
+    }
+}
+
+impl From<queue::InstallTask> for queue::PackageInstallTask {
+    fn from(task: queue::InstallTask) -> Self {
+        Self {
+            name: task.name,
+            description: task.description,
+            icon: task.icon,
+            device_addr: task.device_addr,
+            res_type: task.res_type.into(),
+            source: task.source,
+            watchface_id: task.watchface_id,
+        }
+    }
+}
+
+fn resource_label(res_type: &queue::ResourceType) -> &'static str {
+    package_label(&res_type.clone().into())
 }
 
 impl queue::Host for PluginCtxV4 {
@@ -120,7 +150,7 @@ struct CleanTask {
     watchface_id: Option<String>,
 }
 
-fn clean_task(task: &queue::InstallTask) -> Result<CleanTask, String> {
+fn clean_task(task: &queue::PackageInstallTask) -> Result<CleanTask, String> {
     let name = clean_text(&task.name, MAX_NAME_CHARS);
     if name.is_empty() {
         return Err("name is empty".to_string());
@@ -140,7 +170,7 @@ fn clean_task(task: &queue::InstallTask) -> Result<CleanTask, String> {
         None => None,
     };
     let watchface_id = match task.watchface_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-        Some(id) if matches!(task.res_type, queue::ResourceType::Watchface) && valid_watchface_id(id) => {
+        Some(id) if matches!(task.res_type, queue::PackageType::Watchface) && valid_watchface_id(id) => {
             Some(id.to_string())
         }
         Some(_) => return Err("watchface-id is only for watchfaces and must be 1-16 letters or digits".to_string()),
@@ -155,77 +185,92 @@ fn clean_task(task: &queue::InstallTask) -> Result<CleanTask, String> {
     })
 }
 
+async fn enqueue_package_impl(
+    accessor: &Accessor<PluginCtxV4, PluginCtxV4>,
+    task: queue::PackageInstallTask,
+) -> wasmtime::Result<Result<String, String>> {
+    let (app_handle, plugin_name, plugin_root, permissions) = accessor.with(|mut access| {
+        let ctx = access.get();
+        (
+            ctx.app_handle(),
+            ctx.plugin_name().to_string(),
+            ctx.plugin_root().clone(),
+            ctx.permissions(),
+        )
+    });
+
+    let clean = match clean_task(&task) {
+        Ok(clean) => clean,
+        Err(err) => return Ok(Err(err)),
+    };
+
+    let res_label = package_label(&task.res_type);
+    let params = json!({
+        "plugin": plugin_name,
+        "name": clean.name,
+        "resourceType": res_label,
+        "addr": clean.device_addr,
+        "deviceName": resolve_device_name(&clean.device_addr).await,
+    });
+    if !check_permission_declared(&app_handle, permissions.as_ref(), "queue", params).await {
+        return Ok(Err("permission denied".to_string()));
+    }
+
+    // file 来源记下原位置：没能入队时要把文件还给插件
+    let staged = match task.source {
+        queue::InstallSource::File(relative) => stage_file(&app_handle, &plugin_root, &relative)
+            .await
+            .map(|file| (file.staged.clone(), Some(file))),
+        queue::InstallSource::Bytes(bytes) => {
+            if bytes.len() as u64 > MAX_PAYLOAD_BYTES {
+                Err("the package is too large".to_string())
+            } else {
+                stage_bytes(&app_handle, bytes).await.map(|path| (path, None))
+            }
+        }
+    };
+    let (staged, from_plugin_file) = match staged {
+        Ok(staged) => staged,
+        Err(err) => return Ok(Err(err)),
+    };
+
+    let payload = json!({
+        "plugin": plugin_name,
+        "name": clean.name,
+        "description": clean.description,
+        "icon": clean.icon,
+        "deviceAddr": clean.device_addr,
+        "resourceType": res_label,
+        "path": staged,
+        "watchfaceId": clean.watchface_id,
+    });
+    match invoke_frontend::<AddedTask, _>(&app_handle, FRONT_ADD_PLUGIN_INSTALL_METHOD, payload).await {
+        Ok(added) => Ok(Ok(added.task_id)),
+        Err(err) => {
+            // 没进队列就没人会清理这份暂存文件：插件给的文件放回原处，给的内容直接删掉
+            match from_plugin_file {
+                Some(file) => restore_staged(&file, &plugin_root).await,
+                None => remove_staged(&staged).await,
+            }
+            log::warn!("[plugin:{plugin_name}] the frontend refused the install task: {err}");
+            Ok(Err(err.to_string()))
+        }
+    }
+}
+
 impl queue::HostWithStore<PluginCtxV4> for PluginCtxV4 {
     async fn enqueue_install(
         accessor: &Accessor<PluginCtxV4, Self>,
         task: queue::InstallTask,
     ) -> wasmtime::Result<Result<String, String>> {
-        let (app_handle, plugin_name, plugin_root, permissions) = accessor.with(|mut access| {
-            let ctx = access.get();
-            (
-                ctx.app_handle(),
-                ctx.plugin_name().to_string(),
-                ctx.plugin_root().clone(),
-                ctx.permissions(),
-            )
-        });
+        enqueue_package_impl(accessor, task.into()).await
+    }
 
-        let clean = match clean_task(&task) {
-            Ok(clean) => clean,
-            Err(err) => return Ok(Err(err)),
-        };
-
-        let params = json!({
-            "plugin": plugin_name,
-            "name": clean.name,
-            "resourceType": resource_label(&task.res_type),
-            "addr": clean.device_addr,
-            "deviceName": resolve_device_name(&clean.device_addr).await,
-        });
-        if !check_permission_declared(&app_handle, permissions.as_ref(), "queue", params).await {
-            return Ok(Err("permission denied".to_string()));
-        }
-
-        // file 来源记下原位置：没能入队时要把文件还给插件
-        let staged = match task.source {
-            queue::InstallSource::File(relative) => stage_file(&app_handle, &plugin_root, &relative)
-                .await
-                .map(|file| (file.staged.clone(), Some(file))),
-            queue::InstallSource::Bytes(bytes) => {
-                if bytes.len() as u64 > MAX_PAYLOAD_BYTES {
-                    Err("the package is too large".to_string())
-                } else {
-                    stage_bytes(&app_handle, bytes).await.map(|path| (path, None))
-                }
-            }
-        };
-        let (staged, from_plugin_file) = match staged {
-            Ok(staged) => staged,
-            Err(err) => return Ok(Err(err)),
-        };
-
-        let payload = json!({
-            "plugin": plugin_name,
-            "name": clean.name,
-            "description": clean.description,
-            "icon": clean.icon,
-            "deviceAddr": clean.device_addr,
-            "resourceType": resource_label(&task.res_type),
-            "path": staged,
-            "watchfaceId": clean.watchface_id,
-        });
-        match invoke_frontend::<AddedTask, _>(&app_handle, FRONT_ADD_PLUGIN_INSTALL_METHOD, payload).await {
-            Ok(added) => Ok(Ok(added.task_id)),
-            Err(err) => {
-                // 没进队列就没人会清理这份暂存文件：插件给的文件放回原处，给的内容直接删掉
-                match from_plugin_file {
-                    Some(file) => restore_staged(&file, &plugin_root).await,
-                    None => remove_staged(&staged).await,
-                }
-                log::warn!("[plugin:{plugin_name}] the frontend refused the install task: {err}");
-                Ok(Err(err.to_string()))
-            }
-        }
+    async fn enqueue_package(
+        accessor: &Accessor<PluginCtxV4, Self>,
+        task: queue::PackageInstallTask,
+    ) -> wasmtime::Result<Result<String, String>> {
+        enqueue_package_impl(accessor, task).await
     }
 
     async fn cancel_task(
@@ -257,8 +302,8 @@ impl queue::HostWithStore<PluginCtxV4> for PluginCtxV4 {
 mod tests {
     use super::*;
 
-    fn task(name: &str, res_type: queue::ResourceType) -> queue::InstallTask {
-        queue::InstallTask {
+    fn task(name: &str, res_type: queue::PackageType) -> queue::PackageInstallTask {
+        queue::PackageInstallTask {
             name: name.to_string(),
             description: None,
             icon: None,
@@ -271,15 +316,15 @@ mod tests {
 
     #[test]
     fn task_text_is_trimmed_and_limited() {
-        let mut input = task("  Cool\nface\u{7} ", queue::ResourceType::Watchface);
+        let mut input = task("  Cool\nface\u{7} ", queue::PackageType::Watchface);
         input.description = Some("x".repeat(500));
         let clean = clean_task(&input).unwrap();
         assert_eq!(clean.name, "Coolface");
         assert_eq!(clean.description.as_deref().map(|d| d.chars().count()), Some(MAX_DESCRIPTION_CHARS));
         assert_eq!(clean.device_addr, "AA:BB");
 
-        assert!(clean_task(&task("   ", queue::ResourceType::Quickapp)).is_err());
-        let mut no_device = task("ok", queue::ResourceType::Quickapp);
+        assert!(clean_task(&task("   ", queue::PackageType::Quickapp)).is_err());
+        let mut no_device = task("ok", queue::PackageType::Quickapp);
         no_device.device_addr = "  ".to_string();
         assert!(clean_task(&no_device).is_err());
     }
@@ -295,7 +340,7 @@ mod tests {
         assert!(!valid_icon("https://example.com/a b.png"));
         assert!(!valid_icon(&format!("https://example.com/{}", "a".repeat(MAX_ICON_URL_CHARS))));
 
-        let mut input = task("ok", queue::ResourceType::Quickapp);
+        let mut input = task("ok", queue::PackageType::Quickapp);
         input.icon = Some("http://example.com/a.png".to_string());
         assert!(clean_task(&input).is_err());
         input.icon = Some("   ".to_string());
@@ -304,7 +349,7 @@ mod tests {
 
     #[test]
     fn watchface_id_only_applies_to_watchfaces() {
-        let mut input = task("ok", queue::ResourceType::Watchface);
+        let mut input = task("ok", queue::PackageType::Watchface);
         input.watchface_id = Some("1234567890".to_string());
         assert_eq!(clean_task(&input).unwrap().watchface_id.as_deref(), Some("1234567890"));
         input.watchface_id = Some("12345678901234567".to_string());
@@ -312,8 +357,36 @@ mod tests {
         input.watchface_id = Some("../x".to_string());
         assert!(clean_task(&input).is_err());
 
-        let mut app = task("ok", queue::ResourceType::Quickapp);
-        app.watchface_id = Some("1234".to_string());
-        assert!(clean_task(&app).is_err());
+        for non_watchface in [
+            queue::PackageType::Quickapp,
+            queue::PackageType::Firmware,
+            queue::PackageType::Canopus,
+            queue::PackageType::ResPack,
+        ] {
+            let mut non_wf = task("ok", non_watchface);
+            non_wf.watchface_id = Some("1234".to_string());
+            assert!(clean_task(&non_wf).is_err());
+        }
+    }
+
+    #[test]
+    fn package_labels_match_frontend_types() {
+        assert_eq!(package_label(&queue::PackageType::Quickapp), "quickapp");
+        assert_eq!(package_label(&queue::PackageType::Watchface), "watchface");
+        assert_eq!(package_label(&queue::PackageType::Firmware), "firmware");
+        assert_eq!(package_label(&queue::PackageType::Canopus), "canopus");
+        assert_eq!(package_label(&queue::PackageType::ResPack), "res_pack");
+
+        let legacy = queue::InstallTask {
+            name: "n".to_string(),
+            description: None,
+            icon: None,
+            device_addr: "AA:BB".to_string(),
+            res_type: queue::ResourceType::Firmware,
+            source: queue::InstallSource::Bytes(vec![1]),
+            watchface_id: None,
+        };
+        let converted: queue::PackageInstallTask = legacy.into();
+        assert_eq!(package_label(&converted.res_type), "firmware");
     }
 }
