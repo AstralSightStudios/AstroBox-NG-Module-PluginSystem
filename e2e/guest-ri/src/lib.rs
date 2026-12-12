@@ -61,6 +61,26 @@ impl ResourceInstall for Plugin {
                     Err(e) => InstallOutcome::Failed(format!("enqueue: {e}")),
                 }
             }
+            "enqueue-canopus" | "enqueue-respack" => {
+                let (res_type, source) = if data == "enqueue-canopus" {
+                    (queue::PackageType::Canopus, queue::InstallSource::File("downloads/mod.canopus".to_string()))
+                } else {
+                    (queue::PackageType::ResPack, queue::InstallSource::Bytes(vec![5, 6]))
+                };
+                let task = queue::PackageInstallTask {
+                    name: request.resource_name.clone(),
+                    description: None,
+                    icon: None,
+                    device_addr: request.device_addr.clone(),
+                    res_type,
+                    source,
+                    watchface_id: None,
+                };
+                match queue::enqueue_package(task).await {
+                    Ok(id) => InstallOutcome::Redeem(format!("task={id}")),
+                    Err(e) => InstallOutcome::Failed(format!("enqueue: {e}")),
+                }
+            }
             "enqueue-err" => {
                 let task = queue::InstallTask {
                     name: "x".to_string(),

@@ -17,6 +17,7 @@ mod harness {
         imports: {
             "astrobox:psys-host-v4/mass.send": async | store | trappable,
             "astrobox:psys-host-v4/queue.enqueue-install": async | store | trappable,
+            "astrobox:psys-host-v4/queue.enqueue-package": async | store | trappable,
             "astrobox:psys-host-v4/queue.cancel-task": async | store | trappable,
         },
         exports: { default: async | store },
@@ -106,6 +107,24 @@ impl queue::HostWithStore<State> for State {
             task.name, task.description, task.icon, task.device_addr, task.res_type, source, task.watchface_id
         ));
         Ok(Ok("plugin-task-1".to_string()))
+    }
+    async fn enqueue_package(
+        accessor: &Accessor<State, Self>,
+        task: queue::PackageInstallTask,
+    ) -> wasmtime::Result<Result<String, String>> {
+        let rec = accessor.with(|mut a| Arc::clone(&a.get().rec));
+        if task.device_addr == "ERR" {
+            return Ok(Err("device offline".to_string()));
+        }
+        let source = match &task.source {
+            queue::InstallSource::File(p) => format!("file:{p}"),
+            queue::InstallSource::Bytes(b) => format!("bytes:{b:?}"),
+        };
+        rec.lock().unwrap().tasks.push(format!(
+            "name={} desc={:?} icon={:?} dev={} type={:?} src={} wf={:?}",
+            task.name, task.description, task.icon, task.device_addr, task.res_type, source, task.watchface_id
+        ));
+        Ok(Ok("plugin-task-2".to_string()))
     }
     async fn cancel_task(accessor: &Accessor<State, Self>, task_id: String) -> wasmtime::Result<Result<(), String>> {
         let rec = accessor.with(|mut a| Arc::clone(&a.get().rec));
@@ -200,7 +219,7 @@ async fn main() -> Result<()> {
 
     let cases: Vec<&str> = vec![
         "echo", "queued", "pass", "redeem", "redeem-empty", "fail", "enqueue-file", "enqueue-bytes",
-        "enqueue-err", "mass-all", "mass-err", "unknown",
+        "enqueue-canopus", "enqueue-respack", "enqueue-err", "mass-all", "mass-err", "unknown",
     ];
     let outcomes: Vec<(String, String)> = store
         .run_concurrent(async |accessor| {
@@ -229,6 +248,8 @@ async fn main() -> Result<()> {
 
     c.check("enqueue-install (file) + cancel-task round trip through the plugin", by("enqueue-file") == "redeem:task=plugin-task-1", || by("enqueue-file"));
     c.check("enqueue-install (bytes) round trip", by("enqueue-bytes") == "redeem:task=plugin-task-1", || by("enqueue-bytes"));
+    c.check("enqueue-package (canopus) round trip", by("enqueue-canopus") == "redeem:task=plugin-task-2", || by("enqueue-canopus"));
+    c.check("enqueue-package (res-pack) round trip", by("enqueue-respack") == "redeem:task=plugin-task-2", || by("enqueue-respack"));
     c.check("enqueue-install error string reaches the plugin", by("enqueue-err") == "failed:device offline", || by("enqueue-err"));
 
     let r = rec.lock().unwrap();
@@ -238,6 +259,12 @@ async fn main() -> Result<()> {
     c.check("enqueue-install task fields arrive intact: bytes", r.tasks.get(1).map(String::as_str)
         == Some("name=Cool Face 表盘 desc=Some(\"来自测试插件\") icon=Some(\"https://example.com/i.png\") dev=AA:BB:CC type=ResourceType::Watchface src=bytes:[1, 2, 3, 250, 0, 255] wf=Some(\"12345\")"),
         || format!("{:?}", r.tasks.get(1)));
+    c.check("enqueue-package task fields arrive intact: canopus", r.tasks.get(2).map(String::as_str)
+        == Some("name=Cool Face 表盘 desc=None icon=None dev=AA:BB:CC type=PackageType::Canopus src=file:downloads/mod.canopus wf=None"),
+        || format!("{:?}", r.tasks.get(2)));
+    c.check("enqueue-package task fields arrive intact: res-pack", r.tasks.get(3).map(String::as_str)
+        == Some("name=Cool Face 表盘 desc=None icon=None dev=AA:BB:CC type=PackageType::ResPack src=bytes:[5, 6] wf=None"),
+        || format!("{:?}", r.tasks.get(3)));
     c.check("cancel-task receives the id the host returned", r.cancelled == vec!["plugin-task-1".to_string(), "plugin-task-1".to_string()], || format!("{:?}", r.cancelled));
 
     c.check("mass-all outcome", by("mass-all") == "queued", || by("mass-all"));
