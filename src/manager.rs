@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::storage::{InstallPlan, PluginStorage, StorageService};
 use frontbridge::runtime::AppHandle;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use zip::ZipArchive;
 
 use crate::bindings::astrobox::psys_host;
@@ -147,6 +149,14 @@ impl PluginManager {
         }
     }
 
+    fn storage_service(&self) -> Result<StorageService> {
+        let data = self
+            .plugin_root
+            .parent()
+            .context("invalid plugins directory")?;
+        StorageService::open(data, &self.app_handle.path().app_cache_dir()?)
+    }
+
     pub async fn add(&mut self, path: &Path) -> Result<()> {
         crate::wait_for_plugin_initialization_slot().await;
         let dir_label = path
@@ -158,7 +168,7 @@ impl PluginManager {
             "Loading plugin from path {}",
             path.to_string_lossy().to_string()
         );
-        let plugin = Plugin::load(path.to_path_buf(), self.app_handle.clone())?;
+        let plugin = self.load_plugin_from_path(path.to_path_buf(), None).await?;
         let name = plugin.manifest.name.clone();
 
         self.plugins.insert(name.clone(), plugin);
@@ -324,25 +334,18 @@ impl PluginManager {
         }
 
         fs::create_dir_all(&self.plugin_root)?;
+        let service = self.storage_service()?;
         for entry in fs::read_dir(&backup_root)? {
             let backup = entry?.path();
-            if !backup.is_dir() {
+            if !fs::symlink_metadata(&backup)?.is_dir() {
                 let _ = fs::remove_file(backup);
                 continue;
             }
 
-            let Some(manifest) = PluginManifest::load_from_dir(&backup).ok() else {
-                let _ = fs::remove_dir_all(backup);
-                continue;
-            };
-            let destination = self.plugin_root.join(&manifest.name);
-            if destination.exists() {
-                let _ = fs::remove_dir_all(backup);
-            } else if let Err(err) = fs::rename(&backup, &destination) {
+            if let Err(err) = service.recover_backup(&backup, &self.plugin_root, &staging_root) {
                 log::warn!(
-                    "[pluginsystem] failed to restore interrupted plugin update {} -> {}: {err}",
-                    backup.display(),
-                    destination.display()
+                    "[pluginsystem] failed to recover interrupted plugin update {}: {err}",
+                    backup.display()
                 );
             }
         }
@@ -401,9 +404,28 @@ impl PluginManager {
             .with_context(|| format!("failed to restore plugin '{}' during rollback", name))
     }
 
-    async fn load_plugin_from_path(&self, path: PathBuf) -> Result<Plugin> {
+    async fn load_plugin_from_path(
+        &self,
+        path: PathBuf,
+        prepared: Option<PluginStorage>,
+    ) -> Result<Plugin> {
         let app_handle = self.app_handle.clone();
-        tokio::task::spawn_blocking(move || Plugin::load(path, app_handle))
+        let storage = match prepared {
+            Some(storage) => storage,
+            None => {
+                anyhow::ensure!(
+                    fs::symlink_metadata(&path)?.is_dir(),
+                    "invalid plugin directory"
+                );
+                let folder = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("invalid plugin folder")?;
+                let manifest = PluginManifest::load_from_dir(&path)?;
+                self.storage_service()?.load(folder, &manifest)?
+            }
+        };
+        tokio::task::spawn_blocking(move || Plugin::load(path, app_handle, storage))
             .await
             .context("plugin preparation task failed")?
     }
@@ -419,7 +441,7 @@ impl PluginManager {
         };
 
         let mut restored = self
-            .load_plugin_from_path(destination.to_path_buf())
+            .load_plugin_from_path(destination.to_path_buf(), None)
             .await
             .with_context(|| format!("failed to reload plugin '{}' after swap failure", name))?;
         if was_loaded && !was_disabled {
@@ -434,22 +456,98 @@ impl PluginManager {
         Ok(())
     }
 
-    // The install command must not return until the swap and first start have
-    // completed. Otherwise the frontend reports success while Windows may
-    // still be failing to rename or load the staged directory in the
-    // background.
-    async fn activate_staged_plugin(&mut self, name: String, staging_dir: PathBuf) -> Result<()> {
+    async fn confirm_storage_access(&self, name: &str) -> Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let english = !sys_locale::get_locale()
+            .unwrap_or_default()
+            .starts_with("zh");
+        let (title, message) = if english {
+            (
+                "Plugin data access",
+                format!(
+                    "The source of this update could not be matched to the previous installation of “{name}”. Allow the new package to access its saved data and cache?"
+                ),
+            )
+        } else {
+            (
+                "插件数据访问",
+                format!(
+                    "无法确认此安装包与「{name}」原版本的来源一致。是否允许新版本访问已有数据和缓存？"
+                ),
+            )
+        };
+        self.app_handle
+            .dialog()
+            .message(message)
+            .title(title)
+            .buttons(MessageDialogButtons::OkCancel)
+            .show(move |accepted| {
+                let _ = tx.send(accepted);
+            });
+        anyhow::ensure!(rx.await.unwrap_or(false), "plugin installation cancelled");
+        Ok(())
+    }
+
+    async fn activate_staged_plugin(
+        &mut self,
+        name: String,
+        staging_dir: PathBuf,
+        source: Option<String>,
+    ) -> Result<()> {
+        let result = self.install_staged(&name, &staging_dir, source).await;
+        if result.is_err() && staging_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        result
+    }
+
+    async fn install_staged(
+        &mut self,
+        name: &str,
+        staging_dir: &Path,
+        source: Option<String>,
+    ) -> Result<()> {
+        let manifest = PluginManifest::load_from_dir(staging_dir)?;
+        anyhow::ensure!(manifest.name == name, "inconsistent package manifest");
+        let mut service = self.storage_service()?;
+        let plan = service.prepare(&manifest, source)?;
+        let result = self
+            .swap_plugin(name.to_owned(), staging_dir, &mut service, &plan)
+            .await;
+        if result.is_err() && plan.previous_name.is_none() {
+            if let Err(err) = plan.storage.clear(false, true).await {
+                log::warn!("[plugin:{name}] failed to release unused storage: {err}");
+            }
+        }
+        result
+    }
+
+    async fn swap_plugin(
+        &mut self,
+        name: String,
+        staging_dir: &Path,
+        service: &mut StorageService,
+        plan: &InstallPlan,
+    ) -> Result<()> {
+        // 显式 ID 不变时，显示名称可以变化，原安装目录和数据归属保持不变。
         self.updated = true;
         self.emit_progress(&name, "activate", None);
-
-        let destination = self.plugin_root.join(&name);
+        let old_name = plan.previous_name.as_deref().unwrap_or(&name);
+        let destination = self.plugin_root.join(&plan.folder);
         fs::create_dir_all(&self.plugin_root)?;
         let previous_state = self
             .plugins
-            .get(&name)
+            .get(old_name)
             .map(|plugin| (plugin.state.loaded, plugin.state.disabled));
-        let had_destination = destination.exists();
-        let backup_dir = self.backup_dir(&name);
+        let had_destination = destination.try_exists()?;
+        if had_destination {
+            anyhow::ensure!(
+                fs::symlink_metadata(&destination)?.is_dir()
+                    && destination.canonicalize()?.file_name() == destination.file_name(),
+                "plugin installation folder already in use"
+            );
+        }
+        let backup_dir = self.backup_dir(&plan.folder);
         if had_destination {
             if let Some(parent) = backup_dir.parent() {
                 fs::create_dir_all(parent)?;
@@ -462,17 +560,30 @@ impl PluginManager {
         // Stop and release the old runtime before renaming its directory. The
         // replacement is intentionally loaded only after the staged directory
         // reaches its final location.
-        let mut old_plugin = self.plugins.remove(&name);
+        let mut old_plugin = self.plugins.remove(old_name);
         if let Some(plugin) = old_plugin.as_mut() {
             plugin.stop().await;
         }
         drop(old_plugin);
 
+        // 运行时停止后再核对数据归属，取消授权时恢复原实例。
+        plan.storage.kv().wait_idle().await;
+        let access = match plan.needs_consent() {
+            Ok(true) => self.confirm_storage_access(old_name).await,
+            Ok(false) => Ok(()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = access {
+            self.restore_plugin_after_swap_failure(old_name, &destination, previous_state)
+                .await?;
+            return Err(err);
+        }
+
         if had_destination {
             if let Err(err) = fs::rename(&destination, &backup_dir) {
-                let _ = fs::remove_dir_all(&staging_dir);
+                let _ = fs::remove_dir_all(staging_dir);
                 let restore = self
-                    .restore_plugin_after_swap_failure(&name, &destination, previous_state)
+                    .restore_plugin_after_swap_failure(old_name, &destination, previous_state)
                     .await;
                 return match restore {
                     Ok(()) => Err(err).with_context(|| {
@@ -493,12 +604,13 @@ impl PluginManager {
             }
         }
 
-        if let Err(err) = fs::rename(&staging_dir, &destination) {
+        // 新包就位前不加载组件，避免占用待改名的文件。
+        if let Err(err) = fs::rename(staging_dir, &destination) {
             let rollback = self
                 .rollback_plugin_swap(
-                    &name,
+                    old_name,
                     &destination,
-                    &staging_dir,
+                    staging_dir,
                     &backup_dir,
                     had_destination,
                     previous_state,
@@ -506,7 +618,7 @@ impl PluginManager {
                 .await;
             return match rollback {
                 Ok(()) => {
-                    self.emit_current_plugin_state(&name, "rollback");
+                    self.emit_current_plugin_state(old_name, "rollback");
                     Err(anyhow!("failed to activate plugin '{}': {err}", name))
                 }
                 Err(rollback_err) => Err(anyhow!(
@@ -521,14 +633,17 @@ impl PluginManager {
         // Load the component only after the staged directory has reached its
         // final location. This avoids Windows rename failures caused by the
         // component mapping still referencing a file under the staging path.
-        let mut new_plugin = match self.load_plugin_from_path(destination.clone()).await {
+        let mut new_plugin = match self
+            .load_plugin_from_path(destination.clone(), Some(plan.storage.clone()))
+            .await
+        {
             Ok(plugin) => plugin,
             Err(err) => {
                 let rollback = self
                     .rollback_plugin_swap(
-                        &name,
+                        old_name,
                         &destination,
-                        &staging_dir,
+                        staging_dir,
                         &backup_dir,
                         had_destination,
                         previous_state,
@@ -536,7 +651,7 @@ impl PluginManager {
                     .await;
                 return match rollback {
                     Ok(()) => {
-                        self.emit_current_plugin_state(&name, "rollback");
+                        self.emit_current_plugin_state(old_name, "rollback");
                         Err(anyhow!("failed to load plugin '{}': {}", name, err))
                     }
                     Err(rollback_err) => Err(anyhow!(
@@ -556,38 +671,38 @@ impl PluginManager {
             .map(|(_, was_disabled)| was_disabled)
             .unwrap_or(false);
 
-        if should_start {
-            if let Err(err) = new_plugin.run().await {
-                new_plugin.stop().await;
-                drop(new_plugin);
-                let rollback = self
-                    .rollback_plugin_swap(
-                        &name,
-                        &destination,
-                        &staging_dir,
-                        &backup_dir,
-                        had_destination,
-                        previous_state,
-                    )
-                    .await;
-                return match rollback {
-                    Ok(()) => {
-                        self.emit_current_plugin_state(&name, "rollback");
-                        Err(anyhow!("failed to start plugin '{}': {}", name, err))
-                    }
-                    Err(rollback_err) => Err(anyhow!(
-                        "failed to start plugin '{}': {}; rollback failed: {}",
-                        name,
-                        err,
-                        rollback_err
-                    )),
-                };
-            }
+        // 新实例启动和归属表写入均完成后，发布更新事件。
+        let started = if should_start {
+            new_plugin.run().await
         } else {
             new_plugin.state.disabled = should_remain_disabled;
             new_plugin.state.loaded = false;
+            Ok(())
+        };
+        if let Err(err) = started.and_then(|_| service.commit(plan)) {
+            new_plugin.stop().await;
+            drop(new_plugin);
+            self.rollback_plugin_swap(
+                old_name,
+                &destination,
+                staging_dir,
+                &backup_dir,
+                had_destination,
+                previous_state,
+            )
+            .await
+            .with_context(|| format!("plugin '{name}' activation failed: {err}"))?;
+            self.emit_current_plugin_state(old_name, "rollback");
+            return Err(err).with_context(|| format!("failed to activate plugin '{name}'"));
         }
 
+        // 保留重命名前的启用状态，清除旧名称的禁用记录。
+        if old_name != name {
+            self.set_plugin_disabled_persisted(old_name, false).await;
+            self.set_plugin_disabled_persisted(&name, should_remain_disabled)
+                .await;
+            self.emit_plugin_changed(old_name, "removed", None, false, true);
+        }
         let action = if previous_state.is_some() || had_destination {
             "updated"
         } else {
@@ -625,7 +740,16 @@ impl PluginManager {
         }
     }
 
-    pub async fn add_from_dir(&mut self, _name: &str, path: &Path) -> Result<()> {
+    pub async fn add_from_dir(&mut self, name: &str, path: &Path) -> Result<()> {
+        self.add_from_source(name, path, None).await
+    }
+
+    pub async fn add_from_source(
+        &mut self,
+        _name: &str,
+        path: &Path,
+        source: Option<String>,
+    ) -> Result<()> {
         if !path.is_dir() {
             return Err(anyhow!("source path is not a directory"));
         }
@@ -636,7 +760,7 @@ impl PluginManager {
             return Err(err);
         }
         let name = manifest.name.clone();
-        self.activate_staged_plugin(manifest.name, staging_dir)
+        self.activate_staged_plugin(manifest.name, staging_dir, source)
             .await
             .inspect_err(|err| log::error!("[plugin:{}] Failed to install: {err:#}", name))
     }
@@ -657,7 +781,7 @@ impl PluginManager {
             return Err(err);
         }
         let installed_name = manifest.name.clone();
-        self.activate_staged_plugin(manifest.name, staging_dir)
+        self.activate_staged_plugin(manifest.name, staging_dir, None)
             .await
             .inspect_err(|err| {
                 log::error!("[plugin:{}] Failed to install: {err:#}", installed_name)
@@ -882,50 +1006,94 @@ impl PluginManager {
         }
     }
 
-    pub async fn remove(&mut self, name: &String) -> bool {
-        self.updated = true;
-        let (plugin_path, plugin_manifest) = match self.take_plugin_for_cleanup(name).await {
-            Some(plugin) => plugin,
-            None => {
-                log::error!("[plugin:{}] Not found", name);
-                return false;
-            }
-        };
-
-        if let Err(err) = purge_precompiled_component(&plugin_path, &plugin_manifest) {
-            log::warn!(
-                "[plugin:{}] Failed to purge precompiled artifacts: {err}",
-                name
-            );
-        }
-
-        match fs::remove_dir_all(&plugin_path) {
-            Ok(_) => {
-                self.set_plugin_disabled_persisted(name, false).await;
-                self.emit_plugin_changed(
-                    name,
-                    "removed",
-                    Some(plugin_manifest.version.as_str()),
-                    false,
-                    true,
-                );
-                true
-            }
-            Err(e) => {
-                log::error!("[plugin:{}] Failed to remove: {e:?}", name);
-                false
-            }
-        }
+    pub fn plugin_storage(&self, name: &str) -> Result<PluginStorage> {
+        let plugin = self.plugins.get(name).context("plugin not found")?;
+        Ok(plugin.storage.clone())
     }
 
-    pub async fn clear_disabled_flag_for_folder(&mut self, folder_name: &str) {
+    pub async fn clear_storage(&mut self, name: &str, cache_only: bool) -> Result<()> {
+        let plugin = self.plugins.get_mut(name).context("plugin not found")?;
+        let was_running = plugin.state.loaded && !plugin.state.disabled;
+        if was_running {
+            plugin.stop().await;
+        }
+        let cleared = plugin.storage.clear(cache_only, false).await;
+        if was_running {
+            let started = plugin.run().await;
+            if started.is_err() {
+                plugin.stop().await;
+            }
+            self.emit_current_plugin_state(name, "reloaded");
+            started.context("failed to restart plugin after clearing storage")?;
+        }
+        cleared
+    }
+
+    pub async fn remove(&mut self, name: &String) -> bool {
+        self.remove_with_storage(name, false)
+            .await
+            .unwrap_or_else(|err| {
+                log::error!("[plugin:{name}] failed to uninstall: {err}");
+                false
+            })
+    }
+
+    pub async fn remove_with_storage(&mut self, name: &str, keep_data: bool) -> Result<bool> {
+        let Some(plugin) = self.plugins.get(name) else {
+            return Ok(false);
+        };
+        let folder = plugin
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid plugin folder")?
+            .to_owned();
+        self.remove_folder(&folder, keep_data).await
+    }
+
+    // 启动失败的插件可能没有可用的 manifest，卸载时仅按已登记的目录查找数据。
+    pub async fn remove_folder(&mut self, folder: &str, keep_data: bool) -> Result<bool> {
+        StorageService::validate_folder(folder)?;
+        let root = self.plugin_root.canonicalize()?;
+        let path = root.join(folder);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let target = path.canonicalize()?;
+        anyhow::ensure!(
+            target.parent() == Some(root.as_path())
+                && target.file_name().and_then(|s| s.to_str()) == Some(folder)
+                && fs::symlink_metadata(&path)?.is_dir(),
+            "invalid plugin folder"
+        );
+        let mut service = self.storage_service()?;
         let name = self
             .plugins
             .values()
-            .find(|plugin| plugin.path.file_name().and_then(|n| n.to_str()) == Some(folder_name))
+            .find(|plugin| plugin.path.file_name() == target.file_name())
             .map(|plugin| plugin.manifest.name.clone())
-            .unwrap_or_else(|| folder_name.to_string());
+            .or_else(|| service.name_for_folder(folder).map(str::to_owned))
+            .unwrap_or_else(|| folder.to_owned());
+        let mut version = None;
+        if self
+            .plugins
+            .get(&name)
+            .is_some_and(|plugin| plugin.path.file_name() == target.file_name())
+        {
+            if let Some((path, manifest)) = self.take_plugin_for_cleanup(&name).await {
+                if let Err(err) = purge_precompiled_component(&path, &manifest) {
+                    log::warn!("[plugin:{name}] failed to purge precompiled artifacts: {err}");
+                }
+                version = Some(manifest.version);
+            }
+        }
+        self.updated = true;
+        fs::remove_dir_all(&target)?;
+        let cleanup = service.uninstall(folder, keep_data).await;
         self.set_plugin_disabled_persisted(&name, false).await;
+        self.emit_plugin_changed(&name, "removed", version.as_deref(), false, true);
+        cleanup?;
+        Ok(true)
     }
 
     pub async fn load_from_dir(&mut self) -> Result<Vec<String>> {

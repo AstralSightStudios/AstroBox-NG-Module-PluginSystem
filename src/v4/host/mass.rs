@@ -4,7 +4,7 @@
 //! 暂存目录选在前端/逻辑层本来就会清理的「插件下载目录」里，入队后的任务结束时由
 //! 现成的善后命令删掉，不需要另造一套回收。
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use wasmtime::component::Accessor;
 use wasmtime_v4 as wasmtime;
 
+use crate::api::host::paths::resolve_plugin_file;
 use crate::api::host::permission::{check_permission_declared, resolve_device_name};
 use crate::v4::bindings::astrobox::psys_host_v4::mass;
 use crate::v4::ctx::PluginCtxV4;
@@ -66,36 +67,6 @@ pub(crate) async fn stage_bytes(app: &AppHandle, data: Vec<u8>) -> Result<PathBu
         .await
         .map_err(|err| format!("cannot write the staged package: {err}"))?;
     Ok(path)
-}
-
-/// 插件视角的相对路径 → 宿主上的真实路径。必须落在插件目录内：不收绝对路径、`..`，
-/// 也不认指到目录外的符号链接。
-pub(crate) fn resolve_plugin_file(plugin_root: &Path, relative: &str) -> Result<PathBuf, String> {
-    let relative = relative.trim();
-    if relative.is_empty() {
-        return Err("the file path is empty".to_string());
-    }
-    let candidate = Path::new(relative);
-    let clean = candidate
-        .components()
-        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
-    if !clean {
-        return Err("the file path must be relative to the plugin directory".to_string());
-    }
-    let root = plugin_root
-        .canonicalize()
-        .map_err(|err| format!("cannot resolve the plugin directory: {err}"))?;
-    let resolved = root
-        .join(candidate)
-        .canonicalize()
-        .map_err(|err| format!("cannot open the file: {err}"))?;
-    if !resolved.starts_with(&root) {
-        return Err("the file path points outside the plugin directory".to_string());
-    }
-    if !resolved.is_file() {
-        return Err("the path is not a file".to_string());
-    }
-    Ok(resolved)
 }
 
 /// 从插件目录移进暂存目录的文件：`staged` 是暂存后的位置，`origin` 是它在插件目录里的原位置。

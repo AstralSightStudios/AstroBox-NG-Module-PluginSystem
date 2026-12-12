@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginManifest {
+    /// 跨版本保持不变的插件标识。已登记此标识的插件可更改名称。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// 启用 /data 和 /cache。未声明时按组件的存储接口导入决定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_dirs: Option<bool>,
     pub name: String,             // 插件名称
     pub icon: String,             // 插件图标（路径）
     pub version: String,          // 插件版本
@@ -33,6 +39,19 @@ impl PluginManifest {
     pub const SUPPORTED_API_LEVELS: &'static [u32] = &[2, 3, 4];
 
     pub fn validate(&self, manifest_path: &Path) -> Result<()> {
+        if let Some(id) = &self.id {
+            anyhow::ensure!(
+                id.len() <= 128
+                    && id.split('.').all(|part| {
+                        !part.is_empty()
+                            && part
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                    }),
+                "invalid plugin id in manifest: {}",
+                manifest_path.display()
+            );
+        }
         // 统一用 trim 后的名字校验：Windows Win32 会规范化尾随点/空格，
         // 未 trim 的 ".. " / "..." 可被解析成父目录导致安装期目录清除。
         let name = self.name.trim();

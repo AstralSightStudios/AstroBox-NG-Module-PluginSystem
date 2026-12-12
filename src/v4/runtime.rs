@@ -21,11 +21,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
+use frontbridge::runtime::AppHandle;
 use futures_util::StreamExt;
 use futures_util::future::Either;
 use futures_util::stream::FuturesUnordered;
 use serde::{Deserialize, Serialize};
-use frontbridge::runtime::AppHandle;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wasmtime_v4 as wasmtime;
 
@@ -35,6 +35,7 @@ use wasmtime_wasi_v4::{FsPerms, WasiCtx, WasiCtxBuilder};
 
 use crate::manifest::PluginManifest;
 use crate::plugin::PluginRegisterState;
+use crate::storage::PluginStorage;
 use crate::v4::bindings::PsysWorldV4;
 use crate::v4::bindings_canopusconnect::PsysPluginCanopusconnectExport;
 use crate::v4::bindings_http::PsysPluginHttpExport;
@@ -249,6 +250,7 @@ pub(crate) struct PluginRuntimeV4 {
     engine: wasmtime::Engine,
     component: Component,
     plugin_root: PathBuf,
+    storage: PluginStorage,
     app_handle: AppHandle,
     register_state: Arc<PluginRegisterState>,
     permissions: Arc<Vec<String>>,
@@ -264,6 +266,7 @@ impl PluginRuntimeV4 {
         path: &Path,
         manifest: &PluginManifest,
         app_handle: AppHandle,
+        mut storage: PluginStorage,
         register_state: Arc<PluginRegisterState>,
         permissions: Arc<Vec<String>>,
     ) -> Result<Self> {
@@ -282,6 +285,13 @@ impl PluginRuntimeV4 {
         let engine = create_engine()?;
         let artifact_path = ensure_precompiled_component(&engine, path, manifest, &entry_path)?;
         let component = load_precompiled_component(&engine, &artifact_path)?;
+        storage.configure_mounts(
+            manifest.storage_dirs,
+            component
+                .component_type()
+                .imports(&engine)
+                .map(|(name, _)| name),
+        );
         let epoch_owner = register_epoch_engine(&engine);
 
         Ok(Self {
@@ -289,6 +299,7 @@ impl PluginRuntimeV4 {
             engine,
             component,
             plugin_root: path.to_path_buf(),
+            storage,
             app_handle,
             register_state,
             permissions,
@@ -305,6 +316,7 @@ impl PluginRuntimeV4 {
     }
 
     fn build_wasi_ctx(&self) -> Result<WasiCtx> {
+        self.storage.ensure_dirs()?;
         let mut builder = WasiCtxBuilder::new();
         builder.stdout(PluginStdioStreamV4::new(
             &self.name,
@@ -323,11 +335,17 @@ impl PluginRuntimeV4 {
                     self.plugin_root.display()
                 )
             })?;
+        for (guest, path) in self.storage.mounts() {
+            builder
+                .preopened_dir(path, guest, FsPerms::ReadWrite)
+                .map_err(anyhow::Error::from)
+                .with_context(|| format!("Failed to pre-open plugin directory {guest}"))?;
+        }
         Ok(builder.build())
     }
 
-    fn build_linker(&self) -> Result<Linker<PluginCtxV4>> {
-        let mut linker = Linker::new(&self.engine);
+    fn build_linker(engine: &wasmtime::Engine) -> Result<Linker<PluginCtxV4>> {
+        let mut linker = Linker::new(engine);
 
         // p2 与 p3 都装上：即使插件本身是 p3 世界，它的语言运行时（wasi-libc、
         // SpiderMonkey、CPython 等）很可能仍然按 p2 链接标准库，两边都提供才不会
@@ -348,6 +366,12 @@ impl PluginRuntimeV4 {
         PsysWorldV4::add_to_linker::<PluginCtxV4, PluginCtxV4>(&mut linker, |ctx| ctx)
             .map_err(anyhow::Error::from)
             .context("Failed to register the level 4 plugin host interface")?;
+        crate::v4::host::storage::PsysStorage::add_to_linker::<
+            PluginCtxV4,
+            wasmtime::component::HasSelf<PluginStorage>,
+        >(&mut linker, |ctx| &mut ctx.storage)
+        .map_err(anyhow::Error::from)
+        .context("Failed to register the level 4 plugin storage interface")?;
 
         Ok(linker)
     }
@@ -366,6 +390,7 @@ impl PluginRuntimeV4 {
                 wasi_ctx,
                 self.app_handle.clone(),
                 self.plugin_root.clone(),
+                self.storage.clone(),
                 self.name.clone(),
                 Arc::clone(&self.register_state),
                 Arc::clone(&self.permissions),
@@ -398,7 +423,7 @@ impl PluginRuntimeV4 {
         let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<WsDispatch>();
         let (socket_tx, mut socket_rx) = mpsc::unbounded_channel::<SocketDispatch>();
         let mut store = self.create_store(generation, http_tx, ws_tx, socket_tx)?;
-        let linker = self.build_linker()?;
+        let linker = Self::build_linker(&self.engine)?;
         let component = self.component.clone();
         let plugin_name = self.name.clone();
         let register_state = Arc::clone(&self.register_state);
@@ -488,6 +513,7 @@ impl PluginRuntimeV4 {
                         .map(|export| export.astrobox_psys_plugin_v4_resource_install());
                     let mut in_flight = FuturesUnordered::new();
 
+                    // 各通道共用一个实例，在等待宿主回调时继续接收其他事件。
                     loop {
                         tokio::select! {
                             command = cmd_rx.recv() => {
@@ -539,6 +565,7 @@ impl PluginRuntimeV4 {
             }
         });
 
+        // 启动失败时释放已申请的网络资源，避免影响回滚后的实例。
         match ready_rx.await {
             Ok(Ok(())) => {
                 let mut guard = self.driver.lock().await;
@@ -578,8 +605,8 @@ impl PluginRuntimeV4 {
         if let Some(handle) = handle {
             // 丢掉发送端让 driver 自己收尾，再等它结束；卡住就硬停。
             drop(handle.cmd_tx);
-            let abort_handle = handle.task.abort_handle();
-            if tokio::time::timeout(std::time::Duration::from_secs(5), handle.task)
+            let mut task = handle.task;
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
                 .await
                 .is_err()
             {
@@ -587,7 +614,9 @@ impl PluginRuntimeV4 {
                     "[plugin:{}] api level 4 driver did not stop in time; aborting",
                     self.name
                 );
-                abort_handle.abort();
+                // 等待旧实例释放预打开的目录句柄，再清理缓存或替换插件。
+                task.abort();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
             }
         }
     }
@@ -694,16 +723,18 @@ async fn dispatch(
             .call_on_ui_event(accessor, event_id, event, payload)
             .await
             .map(|_| ()),
-        V4Command::UiRender { element_id } => {
-            events.call_on_ui_render(accessor, element_id).await
-        }
+        V4Command::UiRender { element_id } => events.call_on_ui_render(accessor, element_id).await,
         V4Command::CardRender { card_id } => events.call_on_card_render(accessor, card_id).await,
         V4Command::CanopusConnectMessage {
             addr,
             module,
             payload,
         } => match canopus {
-            Some(canopus) => canopus.call_on_message(accessor, addr, module, payload).await,
+            Some(canopus) => {
+                canopus
+                    .call_on_message(accessor, addr, module, payload)
+                    .await
+            }
             None => {
                 log::debug!(
                     "[plugin:{plugin_name}] no canopusconnect handler export; message dropped"
@@ -719,10 +750,14 @@ async fn dispatch(
                     .await
                     .map(Into::into)
                     .map_err(|err| {
-                        log::error!("[plugin:{plugin_name}] resource install handler failed: {err}");
+                        log::error!(
+                            "[plugin:{plugin_name}] resource install handler failed: {err}"
+                        );
                         err.to_string()
                     }),
-                None => Err("plugin does not export astrobox:psys-plugin-v4/resource-install".to_string()),
+                None => Err(
+                    "plugin does not export astrobox:psys-plugin-v4/resource-install".to_string(),
+                ),
             };
             let _ = reply.send(outcome);
             return;
@@ -737,6 +772,16 @@ async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level4_storage_import_is_optional() {
+        let engine = create_engine().unwrap();
+        let linker = PluginRuntimeV4::build_linker(&engine).unwrap();
+        for wat in crate::api::host::storage::test_components("psys-host-v4") {
+            let component = Component::new(&engine, wat).unwrap();
+            linker.instantiate_pre(&component).unwrap();
+        }
+    }
 
     /// 用真实的 Level 4 插件组件校验宿主契约。
     ///
@@ -760,13 +805,7 @@ mod tests {
         let engine = create_engine().expect("engine");
         let component = Component::new(&engine, &bytes).expect("compile component");
 
-        let mut linker: Linker<PluginCtxV4> = Linker::new(&engine);
-        wasmtime_wasi_v4::p2::add_to_linker_async(&mut linker).expect("wasi p2");
-        wasmtime_wasi_v4::p3::add_to_linker(&mut linker).expect("wasi p3");
-        wasmtime_wasi_http_v4::p2::add_only_http_to_linker_async(&mut linker).expect("http p2");
-        wasmtime_wasi_http_v4::p3::add_to_linker(&mut linker).expect("http p3");
-        PsysWorldV4::add_to_linker::<PluginCtxV4, PluginCtxV4>(&mut linker, |ctx| ctx)
-            .expect("astrobox host interfaces");
+        let linker = PluginRuntimeV4::build_linker(&engine).expect("level 4 linker");
 
         // 这一步就是契约校验：缺任何一个导入、或签名对不上都会在这里报错。
         linker

@@ -19,6 +19,7 @@ use wasmtime_wasi_http_v4::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 use wasmtime_wasi_v4::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::plugin::PluginRegisterState;
+use crate::storage::PluginStorage;
 use crate::v4::http_server::{HttpDispatch, HttpServerRegistry};
 use crate::v4::socket::{SocketDispatch, SocketRegistry};
 use crate::v4::websocket::{WebSocketRegistry, WsDispatch};
@@ -30,6 +31,7 @@ pub struct PluginCtxV4 {
     http_ctx: WasiHttpCtx,
     app_handle: AppHandle,
     plugin_root: PathBuf,
+    pub(crate) storage: PluginStorage,
     register_state: Arc<PluginRegisterState>,
     plugin_name: String,
     permissions: Arc<Vec<String>>,
@@ -49,6 +51,7 @@ impl PluginCtxV4 {
         wasi_ctx: WasiCtx,
         app_handle: AppHandle,
         plugin_root: PathBuf,
+        storage: PluginStorage,
         plugin_name: String,
         register_state: Arc<PluginRegisterState>,
         permissions: Arc<Vec<String>>,
@@ -66,6 +69,7 @@ impl PluginCtxV4 {
             http_ctx: WasiHttpCtx::new(),
             app_handle,
             plugin_root,
+            storage,
             register_state,
             plugin_name,
             permissions,

@@ -11,6 +11,7 @@ use serde_json::json;
 use wasmtime::component::Accessor;
 use wasmtime_v4 as wasmtime;
 
+use crate::api::host::paths::PluginPaths;
 use crate::api::host::permission::{check_permission_declared, resolve_device_name};
 use crate::v4::bindings::astrobox::psys_host_v4::queue;
 use crate::v4::ctx::PluginCtxV4;
@@ -73,6 +74,7 @@ impl queue::Host for PluginCtxV4 {
         file_path: String,
     ) -> wasmtime::Result<()> {
         let plugin_name = self.plugin_name().to_string();
+        let paths = PluginPaths::new(self.plugin_root(), &self.storage);
         let app_handle = self.app_handle();
         let permissions = self.permissions();
         let params = json!({
@@ -93,7 +95,14 @@ impl queue::Host for PluginCtxV4 {
                 return;
             }
 
-            let payload = json!({ "files": [file_path] });
+            let file = match paths.queue_file(file_path) {
+                Ok(file) => file,
+                Err(err) => {
+                    log::warn!("[plugin:{plugin_name}] invalid queue file: {err}");
+                    return;
+                }
+            };
+            let payload = json!({ "files": [file] });
             if let Err(err) = invoke_frontend::<bool, _>(
                 &app_handle,
                 FRONT_FILE_ADD_TO_QUEUE_METHOD,
@@ -189,12 +198,13 @@ async fn enqueue_package_impl(
     accessor: &Accessor<PluginCtxV4, PluginCtxV4>,
     task: queue::PackageInstallTask,
 ) -> wasmtime::Result<Result<String, String>> {
-    let (app_handle, plugin_name, plugin_root, permissions) = accessor.with(|mut access| {
+    // 从当前实例确定可访问的目录和权限。
+    let (app_handle, plugin_name, paths, permissions) = accessor.with(|mut access| {
         let ctx = access.get();
         (
             ctx.app_handle(),
             ctx.plugin_name().to_string(),
-            ctx.plugin_root().clone(),
+            PluginPaths::new(ctx.plugin_root(), &ctx.storage),
             ctx.permissions(),
         )
     });
@@ -204,6 +214,7 @@ async fn enqueue_package_impl(
         Err(err) => return Ok(Err(err)),
     };
 
+    // 用户授权之前不读取或移动安装包。
     let res_label = package_label(&task.res_type);
     let params = json!({
         "plugin": plugin_name,
@@ -218,14 +229,22 @@ async fn enqueue_package_impl(
 
     // file 来源记下原位置：没能入队时要把文件还给插件
     let staged = match task.source {
-        queue::InstallSource::File(relative) => stage_file(&app_handle, &plugin_root, &relative)
-            .await
-            .map(|file| (file.staged.clone(), Some(file))),
+        queue::InstallSource::File(path) => {
+            let (root, relative) = match paths.resolve(path.trim()) {
+                Ok(resolved) => resolved,
+                Err(err) => return Ok(Err(err)),
+            };
+            stage_file(&app_handle, root, relative)
+                .await
+                .map(|file| (file.staged.clone(), Some((file, root))))
+        }
         queue::InstallSource::Bytes(bytes) => {
             if bytes.len() as u64 > MAX_PAYLOAD_BYTES {
                 Err("the package is too large".to_string())
             } else {
-                stage_bytes(&app_handle, bytes).await.map(|path| (path, None))
+                stage_bytes(&app_handle, bytes)
+                    .await
+                    .map(|path| (path, None))
             }
         }
     };
@@ -234,6 +253,7 @@ async fn enqueue_package_impl(
         Err(err) => return Ok(Err(err)),
     };
 
+    // 前端只接收宿主暂存路径。
     let payload = json!({
         "plugin": plugin_name,
         "name": clean.name,
@@ -244,12 +264,14 @@ async fn enqueue_package_impl(
         "path": staged,
         "watchfaceId": clean.watchface_id,
     });
-    match invoke_frontend::<AddedTask, _>(&app_handle, FRONT_ADD_PLUGIN_INSTALL_METHOD, payload).await {
+    match invoke_frontend::<AddedTask, _>(&app_handle, FRONT_ADD_PLUGIN_INSTALL_METHOD, payload)
+        .await
+    {
         Ok(added) => Ok(Ok(added.task_id)),
         Err(err) => {
             // 没进队列就没人会清理这份暂存文件：插件给的文件放回原处，给的内容直接删掉
             match from_plugin_file {
-                Some(file) => restore_staged(&file, &plugin_root).await,
+                Some((file, root)) => restore_staged(&file, root).await,
                 None => remove_staged(&staged).await,
             }
             log::warn!("[plugin:{plugin_name}] the frontend refused the install task: {err}");
