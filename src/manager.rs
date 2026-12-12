@@ -1123,18 +1123,18 @@ fn extract_abp_to_dir(package_raw: &[u8], destination: &Path) -> Result<()> {
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        let relative_path = file.mangled_name();
+        let relative_path = file.mangled_name()?;
         let outpath = destination.join(&relative_path);
         if !outpath.starts_with(destination) {
             return Err(anyhow!(
                 "plugin package contains an unsafe path: {}",
-                file.name()
+                file.name()?
             ));
         }
         if !seen_paths.insert(outpath.clone()) {
             return Err(anyhow!(
                 "plugin package contains a duplicate path: {}",
-                file.name()
+                file.name()?
             ));
         }
         unpacked_bytes = unpacked_bytes.saturating_add(file.size());
@@ -1145,7 +1145,7 @@ fn extract_abp_to_dir(package_raw: &[u8], destination: &Path) -> Result<()> {
             ));
         }
 
-        if file.name().ends_with('/') {
+        if file.name()?.ends_with('/') {
             fs::create_dir_all(&outpath)?;
         } else {
             if let Some(parent) = outpath.parent() {
@@ -1173,11 +1173,11 @@ fn resolve_manifest_from_abp(package_raw: &[u8]) -> Result<PluginManifest> {
 
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        if file.name().ends_with('/') {
+        if file.name()?.ends_with('/') {
             continue;
         }
 
-        let file_name = file.mangled_name();
+        let file_name = file.mangled_name()?;
         let is_manifest = file_name
             .file_name()
             .and_then(|name| name.to_str())

@@ -22,7 +22,7 @@ impl psys_host::os::HostWithStore for PluginCtx {
         accessor: &Accessor<T, Self>,
     ) -> impl core::future::Future<Output = FutureReader<HostString>> + Send {
         make_string_future(accessor, || {
-            whoami::fallible::hostname().unwrap_or_else(|_| "unknown-host".to_string())
+            whoami::hostname().unwrap_or_else(|_| "unknown-host".to_string())
         })
     }
 

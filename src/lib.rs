@@ -128,6 +128,7 @@ pub mod provider_action_bridge;
 pub mod resource_install;
 mod transport_runtime;
 mod v4;
+pub mod v5;
 
 pub const PLUGINSYSTEM_READY_EVENT: &str = "astrobox://pluginsystem/ready";
 pub const PLUGINSYSTEM_PROGRESS_EVENT: &str = "astrobox://pluginsystem/progress";

@@ -27,10 +27,22 @@ pub struct PluginManifest {
     pub enable_settings_button: Option<bool>, // 是否在插件窗口右上角显示设置按钮
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_default_padding: Option<bool>, // 是否去掉插件UI渲染区域的默认内边距
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PluginRuntimeKind {
+    #[default]
+    Component,
+    JavaScript,
+    Python,
 }
 
 impl PluginManifest {
-    pub const SUPPORTED_API_LEVELS: &'static [u32] = &[2, 3, 4];
+    pub const SUPPORTED_API_LEVELS: &'static [u32] = &[2, 3, 4, 5];
 
     pub fn validate(&self, manifest_path: &Path) -> Result<()> {
         // 统一用 trim 后的名字校验：Windows Win32 会规范化尾随点/空格，
@@ -72,7 +84,56 @@ impl PluginManifest {
             ));
         }
 
+        if self.api_level == 5 {
+            anyhow::ensure!(
+                name == self.name && portable_segment(name),
+                "invalid API level 5 plugin name"
+            );
+            let runtime = self.runtime_kind()?;
+            validate_v5_path(&self.entry)?;
+            let extension_matches = match runtime {
+                PluginRuntimeKind::Component => self.entry.ends_with(".wasm"),
+                PluginRuntimeKind::JavaScript => {
+                    self.entry.ends_with(".mjs") || self.entry.ends_with(".js")
+                }
+                PluginRuntimeKind::Python => self.entry.ends_with(".py"),
+            };
+            anyhow::ensure!(
+                extension_matches,
+                "API level 5 entry does not match runtime {runtime:?}"
+            );
+            if !self.icon.is_empty() {
+                validate_v5_path(&self.icon)?;
+            }
+            for file in &self.additional_files {
+                validate_v5_path(file)?;
+            }
+            if let Some(web_entry) = &self.web_entry {
+                validate_v5_path(web_entry)?;
+                anyhow::ensure!(
+                    web_entry.ends_with(".html"),
+                    "web_entry must be an HTML file"
+                );
+                anyhow::ensure!(
+                    web_entry != &self.entry && web_entry != &self.icon,
+                    "web_entry must be distinct from entry and icon"
+                );
+            }
+        }
+
         Ok(())
+    }
+
+    pub fn runtime_kind(&self) -> Result<PluginRuntimeKind> {
+        match self.runtime.as_ref() {
+            None => Ok(PluginRuntimeKind::Component),
+            Some(value) => match value.as_str() {
+                Some("component") => Ok(PluginRuntimeKind::Component),
+                Some("javascript") => Ok(PluginRuntimeKind::JavaScript),
+                Some("python") => Ok(PluginRuntimeKind::Python),
+                _ => anyhow::bail!("unsupported API level 5 runtime: {value}"),
+            },
+        }
     }
 
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
@@ -96,5 +157,80 @@ impl PluginManifest {
     pub fn entry_wasm_path(&self, base_dir: &Path) -> PathBuf {
         let entry = self.entry.clone();
         base_dir.join(entry)
+    }
+}
+
+fn portable_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment.ends_with(['.', ' '])
+        || segment.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        || segment.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let basename = segment
+        .split_once('.')
+        .map_or(segment, |(name, _)| name)
+        .trim_end()
+        .to_ascii_lowercase();
+    !matches!(basename.as_str(), "con" | "prn" | "aux" | "nul")
+        && !["com", "lpt"].into_iter().any(|prefix| {
+            basename.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        })
+}
+
+fn validate_v5_path(path: &str) -> Result<()> {
+    anyhow::ensure!(
+        !path.eq_ignore_ascii_case("manifest.json") && path.split('/').all(portable_segment),
+        "unsafe API level 5 package path: {path:?}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v5_paths_are_portable_relative_package_paths() {
+        for valid in ["backend/main.py", "ui/index.html", "lib/数据.txt"] {
+            assert!(validate_v5_path(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "../ui.html",
+            "/ui.html",
+            "ui//index.html",
+            "ui/./index.html",
+            "ui/a. /index.html",
+            "C:/ui.html",
+            "ui\\index.html",
+            "aux.html",
+            "COM¹/data",
+            "manifest.json",
+        ] {
+            assert!(validate_v5_path(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn script_entries_are_opt_in_at_level_five() {
+        let mut manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "name": "Test", "icon": "", "version": "0.1.0", "description": "", "author": "", "website": "",
+            "entry": "backend/main.py", "wasi_version": 0, "api_level": 5, "permissions": [],
+            "runtime": "python", "web_entry": "ui/index.html"
+        })).unwrap();
+        let path = Path::new("manifest.json");
+        assert!(manifest.validate(path).is_ok());
+        manifest.runtime = Some(serde_json::json!("unrelated-legacy-metadata"));
+        assert!(manifest.validate(path).is_err());
+        for api_level in [2, 3, 4] {
+            manifest.api_level = api_level;
+            assert!(manifest.validate(path).is_ok());
+        }
     }
 }

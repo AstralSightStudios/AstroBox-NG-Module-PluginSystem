@@ -88,7 +88,7 @@ fn configure_platform(config: &mut Config) -> Result<()> {
         .memory_reservation_for_growth(RESERVE);
 
     log::info!(
-        "[pluginsystem::v4] iOS detected; wasmtime 48 configured for interpreter mode via target `{pulley_triple}`"
+        "[pluginsystem::v4] iOS detected; wasmtime 51 configured for interpreter mode via target `{pulley_triple}`"
     );
 
     Ok(())
@@ -112,7 +112,7 @@ pub(crate) fn create_engine() -> Result<Engine> {
 
     Engine::new(&config)
         .map_err(anyhow::Error::from)
-        .context("Failed to initialize the Wasmtime 48 engine for API level 4")
+        .context("Failed to initialize the Wasmtime 51 engine for API level 4/5")
 }
 
 #[cfg(test)]
