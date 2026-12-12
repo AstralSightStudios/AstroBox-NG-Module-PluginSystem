@@ -21,6 +21,14 @@ export interface NavigationDomOptions<Name extends string> {
   showHeader?: boolean;
   showTabBar?: boolean;
   tabIcons?: Partial<Record<Name, { src: string; selectedSrc?: string }>>;
+  tabBarAppearance?: {
+    /** Show the selected tab icon's background. Defaults to true. */
+    iconBackground?: boolean;
+    /** Show the background on pointer hover. Defaults to true. */
+    hoverBackground?: boolean;
+  };
+  /** Animate route changes. Defaults to true and respects reduced motion. */
+  animatePages?: boolean;
   /** Trailing actions in local preview, or an actions row inside the hosted page. */
   headerActions?: HTMLElement;
   backLabel?: string;

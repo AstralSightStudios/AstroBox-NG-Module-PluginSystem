@@ -151,6 +151,7 @@ const unmount = mountNavigation(document.querySelector("#plugin"), router, {
     home: { src: homeIcon, selectedSrc: homeSelectedIcon },
     settings: { src: settingsIcon },
   },
+  tabBarAppearance: { iconBackground: false, hoverBackground: false },
   backLabel: "返回",
   tabBarLabel: "插件页面",
   pages: {
@@ -181,10 +182,14 @@ const unmount = mountNavigation(document.querySelector("#plugin"), router, {
 
 AstroBox 内的 v5 插件共用一条宿主顶栏。把已有的 `web` 客户端传给 `mountNavigation` 后，顶栏显示当前路由标题。详情页的返回键弹出插件栈，右侧胶囊提供插件详情、插件设置（如已启用）和关闭。自绘渲染器可直接调用 `web.bindNavigation(router)`，卸载时调用返回的取消绑定函数。使用旧版 SDK 打包的插件可以升级 SDK 并重打包接入这套顶栏。
 
-默认底栏在标签首页显示图标和文字。`tabIcons` 按路由名传入随包内联的图片，`selectedSrc` 可为选中态提供单独图标。只声明标签文字也可以使用。独立预览时 DOM 渲染器提供本地顶栏，`headerActions` 在预览顶栏右侧显示，进入 AstroBox 后则放在内容区的操作行。页面按钮加上 `ab-v5-nav__button` 即可使用默认样式，再加 `data-variant="primary"` 可突出主操作。
+默认底栏在标签首页显示图标和文字。`tabIcons` 按路由名传入随包内联的图片，`selectedSrc` 可为选中态提供单独图标。只声明标签文字也可以使用。`tabBarAppearance.iconBackground: false` 关闭选中图标的底色，`tabBarAppearance.hoverBackground: false` 关闭鼠标悬停底色，两项可独立设置。键盘焦点提示仍可见。
+
+独立预览时 DOM 渲染器提供本地顶栏，`headerActions` 在预览顶栏右侧显示，进入 AstroBox 后则放在内容区的操作行。页面按钮加上 `ab-v5-nav__button` 即可使用默认样式，再加 `data-variant="primary"` 可突出主操作。
 
 默认样式根据 WebView 的浅色或深色模式切换。可以在插件容器上设置 `--ab-v5-nav-background`、`--ab-v5-nav-surface`、`--ab-v5-nav-text`、`--ab-v5-nav-muted`、`--ab-v5-nav-accent`、`--ab-v5-nav-accent-text`、`--ab-v5-nav-line`、`--ab-v5-nav-control` 和 `--ab-v5-nav-selected` 调整颜色。`--ab-v5-nav-font`、`--ab-v5-nav-gutter` 和 `--ab-v5-nav-header-side` 分别控制字体、边距和顶栏两侧留给按钮的宽度。插件可以用自己的 CSS 覆盖默认样式，也可以省略 `navigation.css` 并自行定义布局。`--ab-v5-nav-tab-icon-size` 控制底栏图标尺寸。`showHeader: false` 关闭预览顶栏和内容操作行，`showTabBar: false` 关闭底栏。自绘控件可订阅同一个 router，并使用 DOM 渲染器管理页面生命周期。
 
-页面工厂首次显示对应路由实例时执行，被覆盖的页面保留 DOM。可返回 `{ onShow, onHide, onUnload }` 挂接显示、隐藏和卸载，例如在 `onHide` 暂停轮询。也可直接返回一个函数作为 `onUnload`。弹出、替换、重开或卸载时会清理对应页面。调用 `unmount()` 可移除渲染器及其页面。
+默认页面动效为 200ms。入栈和返回用方向相反的轻滑淡入淡出，切换标签用交叉淡入淡出。设置 `animatePages: false` 可关闭动效。系统开启减弱动态效果时会自动关闭。快速导航会结算上一段动效，并立即切到最新页面。
+
+页面工厂首次显示对应路由实例时执行，被覆盖的页面保留 DOM。可返回 `{ onShow, onHide, onUnload }` 挂接显示、隐藏和卸载，例如在 `onHide` 暂停轮询。也可直接返回一个函数作为 `onUnload`。生命周期回调在路由变化时执行。离场视图在动效结束前保持不可交互，随后隐藏或移除。调用 `unmount()` 可移除渲染器及其页面。
 
 页面切换发生在当前 iframe 的内容区。插件路由使用独立的内存栈，宿主顶栏的返回键弹出插件内页面，关闭键退出插件。整个 iframe 共用一个 `connectAstroboxWeb()` 客户端，页面切换无需重连。[JavaScript 模板仓](https://github.com/AstralSightStudios/AstroBox-NG-Plugin-Template-JS) 中的 `examples/v5` 用 Echo 和 Navigation 两个标签展示入栈、替换、返回和重开。

@@ -5,11 +5,14 @@ export function mountNavigation(root, router, {
   showHeader = true,
   showTabBar = true,
   tabIcons,
+  tabBarAppearance,
+  animatePages = true,
   headerActions,
   backLabel = "Back",
   tabBarLabel = "Pages",
 }) {
   const document = root.ownerDocument;
+  const reducedMotion = animatePages && document.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)");
   const controls = new AbortController();
   const listenerOptions = { signal: controls.signal };
   const mounted = new Map();
@@ -47,7 +50,11 @@ export function mountNavigation(root, router, {
   frame.append(outlet);
 
   const tabBar = showTabBar && router.tabs.length > 0 ? create("nav", "tabs") : null;
-  if (tabBar) tabBar.setAttribute("aria-label", tabBarLabel);
+  if (tabBar) {
+    tabBar.setAttribute("aria-label", tabBarLabel);
+    if (tabBarAppearance?.iconBackground === false) tabBar.setAttribute("data-icon-background", "none");
+    if (tabBarAppearance?.hoverBackground === false) tabBar.setAttribute("data-hover-background", "none");
+  }
   const tabButtons = tabBar ? router.tabs.map(({ name, label }) => {
     const button = create("button", "tab");
     button.type = "button";
@@ -70,16 +77,63 @@ export function mountNavigation(root, router, {
   if (tabBar) frame.append(tabBar);
 
   let active;
+  let shownStack = [];
+  let stopTransition;
   let rendering = false;
   let disposed = false;
 
-  function removePage(route, view) {
+  reducedMotion?.addEventListener?.("change", () => {
+    if (reducedMotion.matches) stopTransition?.();
+  }, listenerOptions);
+
+  function removePage(route, view, retainContainer = false) {
     mounted.delete(route);
-    view.container.remove();
+    if (!retainContainer) view.container.remove();
     view.cleanup?.();
   }
 
-  function render(snapshot) {
+  function transitionPages(previous, leaving, entering, direction) {
+    const outgoing = leaving.container;
+    const incoming = entering.container;
+    const oldInert = outgoing.inert;
+    const oldAriaHidden = outgoing.getAttribute("aria-hidden");
+    const animations = [];
+    const finish = () => {
+      if (stopTransition !== finish) return;
+      stopTransition = undefined;
+      for (const animation of animations) animation.cancel();
+      outgoing.removeAttribute("data-ab-v5-exiting");
+      incoming.removeAttribute("data-ab-v5-entering");
+      outgoing.inert = oldInert;
+      if (oldAriaHidden === null) outgoing.removeAttribute("aria-hidden");
+      else outgoing.setAttribute("aria-hidden", oldAriaHidden);
+      if (mounted.get(previous) !== leaving) outgoing.remove();
+    };
+    stopTransition = finish;
+    outgoing.inert = true;
+    outgoing.setAttribute("aria-hidden", "true");
+    outgoing.setAttribute("data-ab-v5-exiting", "");
+    incoming.setAttribute("data-ab-v5-entering", "");
+
+    const timing = { duration: 200, easing: "cubic-bezier(.2,.75,.25,1)", fill: "both" };
+    try {
+      animations.push(outgoing.animate([
+        { transform: "translateX(0px)", opacity: 1 },
+        { transform: `translateX(${-direction * 12}px)`, opacity: 0 },
+      ], timing));
+      const animation = incoming.animate([
+        { transform: `translateX(${direction * 24}px)`, opacity: 0 },
+        { transform: "translateX(0px)", opacity: 1 },
+      ], timing);
+      animations.push(animation);
+      animation.addEventListener("finish", finish, { once: true });
+      animation.addEventListener("cancel", finish, { once: true });
+    } catch {
+      finish();
+    }
+  }
+
+  function renderViews(snapshot, leaving) {
     const { current, stack, canGoBack } = snapshot;
     const previous = active;
     if (previous && previous !== current) {
@@ -110,7 +164,7 @@ export function mountNavigation(root, router, {
       if (stack.includes(route)) {
         view.container.hidden = route !== current;
       } else {
-        removePage(route, view);
+        removePage(route, view, view === leaving);
         if (disposed || router.getSnapshot() !== snapshot) return;
       }
     }
@@ -146,8 +200,30 @@ export function mountNavigation(root, router, {
     if (router.getSnapshot() !== snapshot) return;
     if (active !== current) {
       active = current;
+      shownStack = stack;
       if (previous) view.container.focus({ preventScroll: true });
       view.onShow?.();
+    }
+    return view;
+  }
+
+  function render(snapshot) {
+    const previous = active;
+    const { current, stack } = snapshot;
+    if (previous !== current) stopTransition?.();
+    const lastStack = shownStack;
+    const oldView = mounted.get(previous);
+    const leaving = animatePages && previous !== current && !reducedMotion?.matches &&
+      typeof oldView?.container.animate === "function" ? oldView : undefined;
+    try {
+      const entering = renderViews(snapshot, leaving);
+      if (leaving && entering && !disposed && router.getSnapshot() === snapshot) {
+        const direction = lastStack[0] === stack[0] ? (lastStack.includes(current) ? -1 : 1) : 0;
+        const rtl = document.defaultView?.getComputedStyle?.(frame).direction === "rtl";
+        transitionPages(previous, leaving, entering, rtl ? -direction : direction);
+      }
+    } finally {
+      if (!stopTransition && leaving && mounted.get(previous) !== leaving) leaving.container.remove();
     }
   }
 
@@ -172,6 +248,7 @@ export function mountNavigation(root, router, {
     disposed = true;
     controls.abort();
     unsubscribe();
+    stopTransition?.();
     unbindNavigation?.();
     const last = active;
     active = undefined;
