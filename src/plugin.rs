@@ -674,8 +674,11 @@ pub(crate) fn purge_precompiled_component(
     plugin_dir: &Path,
     manifest: &PluginManifest,
 ) -> Result<()> {
+    if manifest.api_level == 5 {
+        return Ok(());
+    }
     // Level 4 的产物是另一份引擎编出来的，索引和文件名都独立。
-    if manifest.api_level >= 4 {
+    if manifest.api_level == 4 {
         crate::v4::runtime::purge_precompiled_component(plugin_dir, manifest);
         return Ok(());
     }
@@ -795,7 +798,7 @@ pub struct PluginRuntime {
 
 /// 插件按 API Level 落在哪一套 wasm 运行时上。
 ///
-/// Level 2/3 用 wasmtime 38（`Legacy`），Level 4 用 wasmtime 48（`V4`）。两者不共享
+/// Level 2/3 用 wasmtime 38（`Legacy`），Level 4/5 用 wasmtime 51（`V4`）。两者不共享
 /// 任何 wasmtime 类型，所以只能整体二选一，不能在同一个结构里混着放。
 #[derive(Clone)]
 enum Backend {
@@ -918,7 +921,7 @@ impl PluginRuntime {
         let register_state = Arc::new(PluginRegisterState::new());
         let permissions = Arc::new(Self::normalize_permissions(&manifest.permissions));
 
-        // Level 4 起换到另一份 wasmtime（48.x / WASI p3），连引擎和预编译产物都是
+        // Level 4/5 使用另一份 wasmtime（51.x），引擎和预编译产物都是
         // 独立的，这里必须在最外层就分流，不能先建一个 38.x 引擎再说。
         let backend = if manifest.api_level >= 4 {
             Backend::V4(Arc::new(crate::v4::runtime::PluginRuntimeV4::initialise(
@@ -1322,6 +1325,7 @@ impl PluginRuntime {
     }
 
     pub async fn dispatch_ui_render(&self, element_id: String) -> Result<()> {
+        anyhow::ensure!(self.api_level != 5, "API level 5 uses a packaged web frontend");
         if let Some(v4) = self.v4() {
             return v4
                 .send(crate::v4::runtime::V4Command::UiRender { element_id })
@@ -1368,6 +1372,7 @@ impl PluginRuntime {
     }
 
     pub async fn dispatch_card_render(&self, element_id: String) -> Result<()> {
+        anyhow::ensure!(self.api_level != 5, "API level 5 does not support legacy cards");
         if let Some(v4) = self.v4() {
             return v4
                 .send(crate::v4::runtime::V4Command::CardRender {
@@ -1487,6 +1492,7 @@ impl PluginRuntime {
         event: String,
         payload: String,
     ) -> Result<()> {
+        anyhow::ensure!(self.api_level != 5, "API level 5 uses web IPC instead of legacy UI events");
         let normalized = Self::normalize_ui_event_name(&event);
         if let Some(v4) = self.v4() {
             let mapped = Self::map_ui_event_to_api4(&normalized).ok_or_else(|| {
@@ -1678,6 +1684,20 @@ impl PluginRuntime {
         self.register_state.list_providers().await
     }
 
+    pub fn web_frontend(&self) -> Result<crate::v5::WebFrontend> {
+        let html = self.v4().and_then(|backend| backend.web_html())
+            .context("plugin has no API level 5 web frontend")?;
+        Ok(crate::v5::WebFrontend { html: html.to_owned(), generation: self.generation() })
+    }
+
+    pub async fn web_request(&self, generation: u64, method: String, payload: String) -> Result<String> {
+        anyhow::ensure!(generation != 0 && self.is_generation_current(generation), "plugin web frontend is stale");
+        let backend = self.v4().context("plugin has no API level 5 web backend")?;
+        let result = backend.web_request(generation, method, payload).await?;
+        anyhow::ensure!(self.is_generation_current(generation), "plugin web frontend is stale");
+        Ok(result)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -1694,6 +1714,9 @@ impl PluginRuntime {
             );
         }
         crate::transport_runtime::cancel_request_waiters(&self.name, self.generation());
+        if self.api_level == 5 {
+            self.generation.store(0, Ordering::Release);
+        }
         crate::api::host::dialog::abort_save_file_sessions(&self.name);
 
         if let Some(v4) = self.v4() {

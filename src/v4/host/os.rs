@@ -48,7 +48,7 @@ impl os::HostWithStore<PluginCtxV4> for PluginCtxV4 {
     }
 
     async fn hostname(_accessor: &Accessor<PluginCtxV4, Self>) -> wasmtime::Result<String> {
-        Ok(whoami::fallible::hostname().unwrap_or_else(|_| "unknown-host".to_string()))
+        Ok(whoami::hostname().unwrap_or_else(|_| "unknown-host".to_string()))
     }
 
     async fn locale(_accessor: &Accessor<PluginCtxV4, Self>) -> wasmtime::Result<String> {
