@@ -2,6 +2,28 @@ const VERSION = 5;
 const METHOD_OR_TOPIC = /^[A-Za-z0-9._:-]{1,96}$/;
 const MAX_BODY_BYTES = 256 * 1024;
 const encoder = new TextEncoder();
+const DEFAULT_SAFE_AREA = { top: 0, right: 0, bottom: 0, left: 0 };
+
+function normalizeSafeArea(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { top, right, bottom, left } = value;
+  const isValid = (entry) => typeof entry === "number" && Number.isFinite(entry) && entry >= 0;
+  if (!isValid(top) || !isValid(right) || !isValid(bottom) || !isValid(left)) return null;
+  return { top, right, bottom, left };
+}
+
+function sameSafeArea(a, b) {
+  return a.top === b.top && a.right === b.right && a.bottom === b.bottom && a.left === b.left;
+}
+
+function applySafeAreaCssVars(frame, insets) {
+  const style = frame.document?.documentElement?.style;
+  if (!style || typeof style.setProperty !== "function") return;
+  style.setProperty("--astrobox-safe-area-top", `${insets.top}px`);
+  style.setProperty("--astrobox-safe-area-right", `${insets.right}px`);
+  style.setProperty("--astrobox-safe-area-bottom", `${insets.bottom}px`);
+  style.setProperty("--astrobox-safe-area-left", `${insets.left}px`);
+}
 
 function assertName(value, label) {
   if (typeof value !== "string" || !METHOD_OR_TOPIC.test(value)) {
@@ -29,9 +51,12 @@ export function connectAstroboxWeb({ timeoutMs = 30_000 } = {}) {
   let closed;
   let port;
   let navigation;
+  let safeArea = normalizeSafeArea(frame.__ASTROBOX_WEB_SAFE_AREA__) ?? { ...DEFAULT_SAFE_AREA };
+  const safeAreaListeners = new Set();
   const pending = new Map();
   const events = new EventTarget();
   const subscriptions = new AbortController();
+  applySafeAreaCssVars(frame, safeArea);
   let resolveReady;
   let rejectReady;
   const ready = new Promise((resolve, reject) => {
@@ -80,6 +105,16 @@ export function connectAstroboxWeb({ timeoutMs = 30_000 } = {}) {
       case "navigate-back":
         navigation?.router.navigateBack();
         break;
+      case "safe-area": {
+        const next = normalizeSafeArea(message.insets);
+        if (!next || sameSafeArea(safeArea, next)) return;
+        safeArea = next;
+        applySafeAreaCssVars(frame, safeArea);
+        for (const listener of [...safeAreaListeners]) {
+          listener({ ...safeArea });
+        }
+        break;
+      }
       case "response": {
         if (typeof message.ok !== "boolean" || typeof message.payload !== "string") return;
         const request = takeRequest(message.id);
@@ -116,6 +151,7 @@ export function connectAstroboxWeb({ timeoutMs = 30_000 } = {}) {
     navigation?.dispose();
     port?.removeEventListener("message", receive);
     port?.close();
+    safeAreaListeners.clear();
     subscriptions.abort();
     clearTimeout(readyTimer);
     rejectReady(error);
@@ -194,6 +230,15 @@ export function connectAstroboxWeb({ timeoutMs = 30_000 } = {}) {
       const receiveEvent = (event) => listener(event.data);
       events.addEventListener(topic, receiveEvent, { signal: subscriptions.signal });
       return () => events.removeEventListener(topic, receiveEvent);
+    },
+    getSafeArea() {
+      return { ...safeArea };
+    },
+    onSafeAreaChange(listener) {
+      if (closed) throw closed;
+      if (typeof listener !== "function") throw new TypeError("listener must be a function");
+      safeAreaListeners.add(listener);
+      return () => safeAreaListeners.delete(listener);
     },
     close() {
       stop(new Error("AstroBox web bridge closed"));

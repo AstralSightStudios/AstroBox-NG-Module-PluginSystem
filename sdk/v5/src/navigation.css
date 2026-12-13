@@ -14,11 +14,18 @@
   color-scheme: light dark;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+  box-sizing: border-box;
   block-size: 100%;
   min-inline-size: 0;
+  padding-top: var(--astrobox-safe-area-top, env(safe-area-inset-top, 0px));
+  padding-inline: var(--astrobox-safe-area-left, env(safe-area-inset-left, 0px)) var(--astrobox-safe-area-right, env(safe-area-inset-right, 0px));
   background: var(--_nav-bg);
   color: var(--_nav-text);
   font-family: var(--ab-v5-nav-font, var(--_nav-font));
+}
+
+:where(.ab-v5-nav:not(:has(> .ab-v5-nav__tabs:not([hidden])))) {
+  padding-bottom: var(--astrobox-safe-area-bottom, env(safe-area-inset-bottom, 0px));
 }
 
 @media (prefers-color-scheme: dark) {
@@ -146,7 +153,7 @@
   display: flex;
   box-sizing: border-box;
   min-inline-size: 0;
-  padding: 3px max(6px, calc((100% - 30rem) / 2)) max(3px, env(safe-area-inset-bottom, 0px));
+  padding: 3px max(6px, calc((100% - 30rem) / 2)) max(3px, var(--astrobox-safe-area-bottom, env(safe-area-inset-bottom, 0px)));
   overflow-x: auto;
   border-block-start: 1px solid var(--_nav-line);
   background: var(--_nav-bg);

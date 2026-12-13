@@ -119,7 +119,14 @@ try {
 
 每个 iframe 页面只创建一个客户端并共享它。`timeoutMs` 可设置握手及每次请求的超时（默认 30 秒）；`close()` 关闭端口、移除监听并拒绝等待中的请求。
 
-握手先由子页面向 `window.parent` 发送 `{ astroboxWeb: 5, session, type: "ready" }`（`session` 取自 `window.__ASTROBOX_WEB_SESSION__`）。父窗口返回 `{ astroboxWeb: 5, type: "connect" }` 和一个 `MessagePort`，这条消息不带 session。SDK 校验消息来源确实是父窗口，再在端口上发 `connected`，等待父窗口的 `ready` 确认。此后只走端口，不再通过窗口传输数据；端口消息均带 `{ astroboxWeb: 5, session, type }`。请求携带字符串 `id`、`method` 和 JSON 字符串 `payload`；响应携带同一 `id`、`ok`，以及 JSON 成功数据或纯文本错误；事件携带 `topic` 和 JSON 字符串 `payload`。
+### 页面安全区（Safe Area）
+
+宿主会让插件 iframe 铺满整个可用视口（`Header` 悬浮在上方），并将四边安全区（单位 `px`，已综合宿主顶栏悬浮高度与系统安全区）传给插件遵循：
+
+- **CSS 变量（开箱即用）**：宿主会在加载时注入 `--astrobox-safe-area-top`、`--astrobox-safe-area-right`、`--astrobox-safe-area-bottom`、`--astrobox-safe-area-left`；使用 `connectAstroboxWeb()` 时，SDK 会在安全区变化时自动同步更新这些 `:root` 变量。插件背景或全屏画布可铺满视口，交互控件、固定栏与主要内容区应使用这些变量预留边距（例如 `padding-top: var(--astrobox-safe-area-top, 0px)`）。官方 `@astrobox/plugin-v5/navigation.css` 已默认接入。
+- **JS API**：通过 `web.getSafeArea()` 读取当前 `{ top, right, bottom, left }`，通过 `web.onSafeAreaChange((insets) => { ... })` 订阅窗口缩放、旋转或安全区变化（返回取消订阅函数）。
+
+握手先由子页面向 `window.parent` 发送 `{ astroboxWeb: 5, session, type: "ready" }`（`session` 取自 `window.__ASTROBOX_WEB_SESSION__`，初始安全区取自 `window.__ASTROBOX_WEB_SAFE_AREA__`）。父窗口返回 `{ astroboxWeb: 5, type: "connect" }` 和一个 `MessagePort`，这条消息不带 session。SDK 校验消息来源确实是父窗口，再在端口上发 `connected`，等待父窗口的 `ready` 确认。此后只走端口，不再通过窗口传输数据；端口消息均带 `{ astroboxWeb: 5, session, type }`。其中宿主向插件推送安全区更新的消息为 `{ astroboxWeb: 5, session, type: "safe-area", insets }`。请求携带字符串 `id`、`method` 和 JSON 字符串 `payload`；响应携带同一 `id`、`ok`，以及 JSON 成功数据或纯文本错误；事件携带 `topic` 和 JSON 字符串 `payload`。
 
 ## 插件内导航
 

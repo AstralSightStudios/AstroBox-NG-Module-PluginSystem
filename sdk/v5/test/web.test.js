@@ -167,3 +167,60 @@ test("times out requests when a ready parent does not answer", async (t) => {
   ready();
   await assert.rejects(client.request("echo"), /request timed out: echo/);
 });
+
+test("exposes initial and updated safe-area insets and syncs CSS variables", (t) => {
+  const cssVars = new Map();
+  const frame = Object.assign(new EventTarget(), {
+    parent: { postMessage() {} },
+    __ASTROBOX_WEB_SESSION__: session,
+    __ASTROBOX_WEB_SAFE_AREA__: { top: 64, right: 0, bottom: 34, left: 0 },
+    crypto: globalThis.crypto,
+    document: {
+      documentElement: {
+        style: {
+          setProperty(name, value) { cssVars.set(name, value); },
+        },
+      },
+    },
+  });
+  Object.defineProperty(globalThis, "window", { value: frame, configurable: true });
+  t.after(() => { delete globalThis.window; });
+  const port = Object.assign(new EventTarget(), {
+    postMessage() {},
+    start() {},
+    close() {},
+  });
+  const client = connectAstroboxWeb();
+  t.after(() => client.close());
+
+  assert.deepEqual(client.getSafeArea(), { top: 64, right: 0, bottom: 34, left: 0 });
+  assert.equal(cssVars.get("--astrobox-safe-area-top"), "64px");
+  assert.equal(cssVars.get("--astrobox-safe-area-bottom"), "34px");
+
+  const changes = [];
+  const off = client.onSafeAreaChange((insets) => changes.push(insets));
+  frame.dispatchEvent(Object.assign(new Event("message"), {
+    source: frame.parent,
+    data: { astroboxWeb: 5, type: "connect" },
+    ports: [port],
+  }));
+  const receive = (message) => port.dispatchEvent(Object.assign(new Event("message"), {
+    data: wire(message),
+  }));
+
+  receive({ type: "safe-area", insets: { top: 64, right: 0, bottom: 34, left: 0 } });
+  receive({ type: "safe-area", insets: { top: -1, right: 0, bottom: 0, left: 0 } });
+  receive({ type: "safe-area", session: "other", insets: { top: 10, right: 10, bottom: 10, left: 10 } });
+  assert.equal(changes.length, 0);
+
+  receive({ type: "safe-area", insets: { top: 56, right: 16, bottom: 20, left: 16 } });
+  assert.deepEqual(client.getSafeArea(), { top: 56, right: 16, bottom: 20, left: 16 });
+  assert.equal(cssVars.get("--astrobox-safe-area-top"), "56px");
+  assert.equal(cssVars.get("--astrobox-safe-area-right"), "16px");
+  assert.equal(cssVars.get("--astrobox-safe-area-bottom"), "20px");
+  assert.equal(cssVars.get("--astrobox-safe-area-left"), "16px");
+
+  off();
+  receive({ type: "safe-area", insets: { top: 48, right: 0, bottom: 0, left: 0 } });
+  assert.deepEqual(changes, [{ top: 56, right: 16, bottom: 20, left: 16 }]);
+});
