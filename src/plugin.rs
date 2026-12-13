@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use corelib::device::xiaomi::packet::v2::layer2::L2Channel;
+use frontbridge::runtime::AppHandle;
 use hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use frontbridge::runtime::AppHandle;
 use tauri::Emitter;
 use tokio::io::AsyncWrite;
 use tokio::sync::Mutex;
@@ -31,6 +31,7 @@ use crate::api::host::PluginCtx;
 use crate::bindings::{PsysWorld, astrobox::psys_host, exports::astrobox::psys_plugin};
 use crate::bindings_v3::{PsysWorldV3, exports::astrobox::psys_plugin::event_v3 as psys_plugin_v3};
 use crate::manifest::PluginManifest;
+use crate::storage::PluginStorage;
 use crate::{PLUGINSYSTEM_PROGRESS_EVENT, PluginSystemProgressPayload};
 
 const PLUGIN_EPOCH_TICKS_PER_CALL: u64 = 300;
@@ -709,6 +710,16 @@ pub(crate) fn create_engine_for_tests() -> Result<Engine> {
     create_engine()
 }
 
+#[test]
+fn legacy_storage_import_is_optional() {
+    let engine = create_engine().unwrap();
+    let linker = PluginRuntime::build_linker(&engine).unwrap();
+    for wat in crate::api::host::storage::test_components("psys-host") {
+        let component = Component::new(&engine, wat).unwrap();
+        linker.instantiate_pre(&component).unwrap();
+    }
+}
+
 fn create_engine() -> Result<Engine> {
     let mut config = Config::default();
     configure_engine(&mut config)?;
@@ -777,6 +788,7 @@ pub struct PluginRuntime {
     name: String,
     api_level: u32,
     plugin_root: PathBuf,
+    storage: PluginStorage,
     app_handle: AppHandle,
     register_state: Arc<PluginRegisterState>,
     permissions: Arc<Vec<String>>,
@@ -887,7 +899,9 @@ impl PluginRuntime {
         path: &Path,
         manifest: &PluginManifest,
         app_handle: AppHandle,
+        mut storage: PluginStorage,
     ) -> Result<Self> {
+        // 按当前安装包的清单定位入口，后续预编译只依赖该入口文件。
         if !path.exists() {
             return Err(corelib::anyhow_site!(
                 "plugin directory does not exist: {}",
@@ -914,6 +928,7 @@ impl PluginRuntime {
                 path,
                 manifest,
                 app_handle.clone(),
+                storage.clone(),
                 Arc::clone(&register_state),
                 Arc::clone(&permissions),
             )?))
@@ -926,6 +941,13 @@ impl PluginRuntime {
 
             log::info!("[plugin:{}] Loading precompiled component...", plugin_name);
             let component = load_precompiled_component(&engine, &artifact_path)?;
+            storage.configure_mounts(
+                manifest.storage_dirs,
+                component
+                    .component_type()
+                    .imports(&engine)
+                    .map(|(name, _)| name),
+            );
 
             let epoch_owner = register_epoch_engine(&engine);
             Backend::Legacy(Arc::new(LegacyBackend {
@@ -936,10 +958,12 @@ impl PluginRuntime {
             }))
         };
 
+        // 存储归属随插件绑定，运行代只在启动时分配。
         Ok(Self {
             name: plugin_name,
             api_level: manifest.api_level,
             plugin_root: path.to_path_buf(),
+            storage,
             app_handle,
             register_state,
             permissions,
@@ -967,10 +991,12 @@ impl PluginRuntime {
     }
 
     fn build_wasi_ctx(&self) -> Result<WasiCtx> {
+        self.storage.ensure_dirs()?;
         let mut builder = WasiCtxBuilder::new();
         builder.stdout(PluginStdioStream::new(&self.name, PluginStdioKind::Stdout));
         builder.stderr(PluginStdioStream::new(&self.name, PluginStdioKind::Stderr));
 
+        // 保留首个预打开目录的顺序和权限，兼容按索引访问安装目录的插件。
         builder
             .preopened_dir(&self.plugin_root, ".", DirPerms::all(), FilePerms::all())
             .with_context(|| {
@@ -979,6 +1005,11 @@ impl PluginRuntime {
                     self.plugin_root.display()
                 )
             })?;
+        for (guest, path) in self.storage.mounts() {
+            builder
+                .preopened_dir(path, guest, DirPerms::all(), FilePerms::all())
+                .with_context(|| format!("Failed to pre-open plugin directory {guest}"))?;
+        }
 
         Ok(builder.build())
     }
@@ -991,6 +1022,7 @@ impl PluginRuntime {
                 wasi_ctx,
                 self.app_handle.clone(),
                 self.plugin_root.clone(),
+                self.storage.clone(),
                 self.name.clone(),
                 Arc::clone(&self.register_state),
                 Arc::clone(&self.permissions),
@@ -1002,9 +1034,12 @@ impl PluginRuntime {
         Ok(store)
     }
 
-    fn build_linker(&self) -> Result<Linker<PluginCtx>> {
-        let mut linker = Linker::new(&self.legacy()?.engine);
-        p2::add_to_linker_async(&mut linker)
+    fn build_linker(engine: &Engine) -> Result<Linker<PluginCtx>> {
+        let mut linker = Linker::new(engine);
+        // 新版 Rust 的 wasm32-wasip2 标准库会导入 exit-with-code。
+        let mut options = p2::bindings::LinkOptions::default();
+        options.cli_exit_with_code(true);
+        p2::add_to_linker_with_options_async(&mut linker, &options)
             .context("Failed to register the WASI interface with Linker")?;
 
         wasmtime_wasi_http::add_only_http_to_linker_async(&mut linker)
@@ -1012,11 +1047,17 @@ impl PluginRuntime {
 
         PsysWorld::add_to_linker::<PluginCtx, PluginCtx>(&mut linker, |ctx| ctx)
             .context("Failed to register the plugin host interface")?;
+        crate::api::host::storage::PsysStorage::add_to_linker::<
+            PluginCtx,
+            wasmtime::component::HasSelf<PluginStorage>,
+        >(&mut linker, |ctx| &mut ctx.storage)
+        .context("Failed to register the plugin storage interface")?;
 
         Ok(linker)
     }
 
     pub async fn run(&self) -> Result<()> {
+        // 同一插件再次启动时，旧实例的回调和注册项立即失效。
         let generation = NEXT_PLUGIN_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.generation.store(generation, Ordering::Release);
         self.register_state.reset_runtime_state().await;
@@ -1029,12 +1070,13 @@ impl PluginRuntime {
             return Ok(());
         }
 
+        // Level 2 和 3 共享宿主接口，包括可选的持久化存储。
         log::info!("[plugin:{}] Creating store...", self.name.clone());
         self.emit_progress("create_store", None);
         let mut store = self.create_store(generation)?;
         log::info!("[plugin:{}] Building linker...", self.name.clone());
         self.emit_progress("build_linker", None);
-        let linker = self.build_linker()?;
+        let linker = Self::build_linker(&self.legacy()?.engine)?;
 
         log::info!("[plugin:{}] Instantiating world...", self.name.clone());
         self.emit_progress("instantiate", None);
@@ -1042,6 +1084,7 @@ impl PluginRuntime {
             let mut guard = self.legacy()?.instance.lock().await;
             *guard = None;
         }
+        // 按插件声明的事件接口实例化，加载成功后再接收事件。
         let _exec = PLUGIN_EXEC_LOCK.lock().await;
         if self.api_level >= 3 {
             let instance = PsysWorldV3::instantiate_async(&mut store, &self.legacy()?.component, &linker)
@@ -1690,12 +1733,13 @@ pub struct Plugin {
     pub path: PathBuf,
     pub manifest: PluginManifest,
     pub runtime: PluginRuntime,
+    pub(crate) storage: PluginStorage,
     pub data: PluginData,
     pub state: PluginState,
 }
 
 impl Plugin {
-    pub fn load(path: PathBuf, app_handle: AppHandle) -> Result<Self> {
+    pub fn load(path: PathBuf, app_handle: AppHandle, storage: PluginStorage) -> Result<Self> {
         if !path.is_dir() {
             return Err(corelib::anyhow_site!(
                 "Invalid plugin path: {}",
@@ -1709,12 +1753,13 @@ impl Plugin {
             "[plugin:{}] Initializing wasi runtime...",
             manifest.clone().name
         );
-        let runtime = PluginRuntime::initialise(&path, &manifest, app_handle)?;
+        let runtime = PluginRuntime::initialise(&path, &manifest, app_handle, storage.clone())?;
 
         Ok(Self {
             path,
             manifest,
             runtime,
+            storage,
             data: PluginData::default(),
             state: PluginState::default(),
         })

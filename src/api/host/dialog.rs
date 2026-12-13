@@ -21,6 +21,7 @@ use wasmtime::component::{Accessor, FutureReader};
 
 use crate::bindings::astrobox::psys_host;
 
+use super::paths::PluginPaths;
 use super::{HostString, HostVec, PluginCtx};
 
 struct SaveFileSession {
@@ -212,16 +213,15 @@ impl psys_host::dialog::HostWithStore for PluginCtx {
     {
         let instance = accessor.instance();
         let future = accessor.with(|mut access| {
-            let app_handle = {
+            let (app_handle, paths) = {
                 let ctx = access.get();
-                ctx.app_handle()
-            };
-            let plugin_root = {
-                let ctx = access.get();
-                ctx.plugin_root().clone()
+                (
+                    ctx.app_handle(),
+                    PluginPaths::new(ctx.plugin_root(), &ctx.storage),
+                )
             };
             FutureReader::new(instance, &mut access, async move {
-                pick_file_with_dialog(app_handle, plugin_root, config, filter).await
+                pick_file_with_dialog(app_handle, paths, config, filter).await
             })
         });
         async move { future }
@@ -426,10 +426,11 @@ pub(crate) async fn show_website_dialog(
 
 pub(crate) async fn pick_file_with_dialog(
     app_handle: AppHandle,
-    plugin_root: std::path::PathBuf,
+    paths: PluginPaths,
     config: psys_host::dialog::PickConfig,
     filter: psys_host::dialog::FilterConfig,
 ) -> Result<psys_host::dialog::PickResult, Error> {
+    // iOS 优先用前端选择器，失败后沿用系统对话框。
     let filter = DialogFileFilter::from(filter);
     #[cfg(target_os = "ios")]
     let selected = match pick_file_with_frontend(&app_handle, &filter).await {
@@ -451,31 +452,34 @@ pub(crate) async fn pick_file_with_dialog(
         });
     };
 
+    // 读取失败时保留目标文件，避免用空数据覆盖已有内容。
     let file_name = resolve_file_name(&file_path);
     let should_read = config.read || config.copy_to.is_some();
-    let file_data = if should_read {
+    let mut file_data = if should_read {
         match app_handle.fs().read(file_path.clone()) {
             Ok(data) => data,
             Err(err) => {
                 log::error!("dialog::pick_file failed to read file: {err}");
-                Vec::new()
+                return Ok(psys_host::dialog::PickResult {
+                    name: file_name.into(),
+                    data: HostVec::new(),
+                });
             }
         }
     } else {
         Vec::new()
     };
 
-    if let Some(target_dir) = config.copy_to {
-        if let Some(dest) = build_copy_target(plugin_root, target_dir.into(), &file_name) {
-            if let Some(parent) = dest.parent() {
-                if let Err(err) = tokio::fs::create_dir_all(parent).await {
-                    log::warn!("dialog::pick_file failed to create dir: {err}");
-                }
-            }
-            if let Err(err) = tokio::fs::write(&dest, &file_data).await {
+    // 读取与复制同时请求时只保留一份文件内容。
+    if let Some(target) = config.copy_to {
+        let name = file_name.clone();
+        file_data = tokio::task::spawn_blocking(move || {
+            if let Err(err) = paths.copy_selected(&target, &name, &file_data) {
                 log::warn!("dialog::pick_file failed to copy file: {err}");
             }
-        }
+            file_data
+        })
+        .await?;
     }
 
     let data = if config.read { file_data } else { Vec::new() };
@@ -673,41 +677,6 @@ fn resolve_file_name(path: &FilePath) -> String {
             .map(|name| name.to_string())
             .unwrap_or_default(),
     }
-}
-
-fn build_copy_target(
-    plugin_root: std::path::PathBuf,
-    target: String,
-    file_name: &str,
-) -> Option<std::path::PathBuf> {
-    let target_path = std::path::PathBuf::from(target);
-    if target_path.is_absolute() {
-        log::warn!("dialog::pick_file rejected absolute copy-to path");
-        return None;
-    }
-
-    let mut safe_path = std::path::PathBuf::new();
-    for component in target_path.components() {
-        match component {
-            std::path::Component::Normal(piece) => safe_path.push(piece),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                log::warn!("dialog::pick_file rejected copy-to with parent dir");
-                return None;
-            }
-            _ => {
-                log::warn!("dialog::pick_file rejected copy-to path component");
-                return None;
-            }
-        }
-    }
-
-    let dest = if safe_path.extension().is_some() {
-        safe_path
-    } else {
-        safe_path.join(file_name)
-    };
-    Some(plugin_root.join(dest))
 }
 
 #[derive(Clone)]

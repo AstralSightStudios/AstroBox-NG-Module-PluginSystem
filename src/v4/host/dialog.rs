@@ -4,10 +4,11 @@
 //! 弹窗、文件选择、分片保存等全部逻辑仍然走 `crate::api::host::dialog` 里的那一份，
 //! 不另起炉灶——否则两套实现迟早会在平台差异（父窗口、iOS 选择器等）上分叉。
 
-use wasmtime_v4 as wasmtime;
 use wasmtime::component::Accessor;
+use wasmtime_v4 as wasmtime;
 
 use crate::api::host::dialog as shared;
+use crate::api::host::paths::PluginPaths;
 use crate::bindings::astrobox::psys_host as psys_host_v2;
 use crate::v4::bindings::astrobox::psys_host_v4::dialog;
 use crate::v4::ctx::PluginCtxV4;
@@ -114,14 +115,17 @@ impl dialog::HostWithStore<PluginCtxV4> for PluginCtxV4 {
         config: dialog::PickConfig,
         filter: dialog::FilterConfig,
     ) -> wasmtime::Result<Result<dialog::PickResult, String>> {
-        let (app_handle, plugin_root) = accessor.with(|mut access| {
+        let (app_handle, paths) = accessor.with(|mut access| {
             let ctx = access.get();
-            (ctx.app_handle(), ctx.plugin_root().clone())
+            (
+                ctx.app_handle(),
+                PluginPaths::new(ctx.plugin_root(), &ctx.storage),
+            )
         });
 
         match shared::pick_file_with_dialog(
             app_handle,
-            plugin_root,
+            paths,
             to_v2_pick_config(config),
             to_v2_filter(filter),
         )

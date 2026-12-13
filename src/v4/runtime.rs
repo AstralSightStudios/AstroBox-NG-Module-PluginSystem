@@ -35,6 +35,7 @@ use wasmtime_wasi_v4::{FsPerms, WasiCtx, WasiCtxBuilder};
 
 use crate::manifest::{PluginManifest, PluginRuntimeKind};
 use crate::plugin::PluginRegisterState;
+use crate::storage::PluginStorage;
 use crate::v4::bindings::PsysWorldV4;
 use crate::v4::bindings::astrobox::psys_host_v4::ui as ui_bindings;
 use crate::v4::bindings::exports::astrobox::psys_plugin_v4::event as plugin_event;
@@ -268,6 +269,7 @@ pub(crate) struct PluginRuntimeV4 {
     web_html: Option<String>,
     web_slots: Arc<tokio::sync::Semaphore>,
     plugin_root: PathBuf,
+    storage: PluginStorage,
     app_handle: AppHandle,
     register_state: Arc<PluginRegisterState>,
     permissions: Arc<Vec<String>>,
@@ -283,6 +285,7 @@ impl PluginRuntimeV4 {
         path: &Path,
         manifest: &PluginManifest,
         app_handle: AppHandle,
+        mut storage: PluginStorage,
         register_state: Arc<PluginRegisterState>,
         permissions: Arc<Vec<String>>,
     ) -> Result<Self> {
@@ -294,6 +297,7 @@ impl PluginRuntimeV4 {
             ));
         }
 
+        // Level 5 的组件与脚本共用宿主引擎，组件在加载时校验接口。
         let (engine, epoch_owner) = if manifest.api_level == 5 {
             v5::engine()?
         } else {
@@ -345,6 +349,18 @@ impl PluginRuntimeV4 {
             )
         };
 
+        // 脚本没有组件导入表，文件目录由清单显式启用。
+        match &program {
+            Program::Component(component) => storage.configure_mounts(
+                manifest.storage_dirs,
+                component
+                    .component_type()
+                    .imports(&engine)
+                    .map(|(name, _)| name),
+            ),
+            Program::Script(_) => storage.configure_mounts(manifest.storage_dirs, std::iter::empty()),
+        }
+
         Ok(Self {
             name: manifest.name.clone(),
             engine,
@@ -353,6 +369,7 @@ impl PluginRuntimeV4 {
             web_html,
             web_slots: Arc::new(tokio::sync::Semaphore::new(v5::MAX_WEB_PENDING)),
             plugin_root: path.to_path_buf(),
+            storage,
             app_handle,
             register_state,
             permissions,
@@ -369,6 +386,7 @@ impl PluginRuntimeV4 {
     }
 
     fn build_wasi_ctx(&self) -> Result<WasiCtx> {
+        self.storage.ensure_dirs()?;
         let mut builder = WasiCtxBuilder::new();
         builder.stdout(PluginStdioStreamV4::new(
             &self.name,
@@ -387,6 +405,12 @@ impl PluginRuntimeV4 {
                     self.plugin_root.display()
                 )
             })?;
+        for (guest, path) in self.storage.mounts() {
+            builder
+                .preopened_dir(path, guest, FsPerms::ReadWrite)
+                .map_err(anyhow::Error::from)
+                .with_context(|| format!("Failed to pre-open plugin directory {guest}"))?;
+        }
         if self.api_level == 5 {
             v5::wasi_network::configure(
                 &mut builder,
@@ -441,6 +465,12 @@ impl PluginRuntimeV4 {
                 .map_err(anyhow::Error::from)
                 .context("Failed to register the level 4 plugin host interface")?;
         }
+        crate::v4::host::storage::PsysStorage::add_to_linker::<
+            PluginCtxV4,
+            wasmtime::component::HasSelf<PluginStorage>,
+        >(&mut linker, |ctx| &mut ctx.storage)
+        .map_err(anyhow::Error::from)
+        .context("Failed to register the plugin storage interface")?;
 
         Ok(linker)
     }
@@ -459,6 +489,7 @@ impl PluginRuntimeV4 {
                 wasi_ctx,
                 self.app_handle.clone(),
                 self.plugin_root.clone(),
+                self.storage.clone(),
                 self.name.clone(),
                 Arc::clone(&self.register_state),
                 Arc::clone(&self.permissions),
@@ -605,6 +636,7 @@ impl PluginRuntimeV4 {
                         .map(|export| export.astrobox_psys_plugin_v4_resource_install());
                     let mut in_flight = FuturesUnordered::new();
 
+                    // 各通道共用一个实例，在等待宿主回调时继续接收其他事件。
                     loop {
                         tokio::select! {
                             command = cmd_rx.recv() => {
@@ -664,6 +696,7 @@ impl PluginRuntimeV4 {
         } else {
             ready_rx.await
         };
+        // 启动失败时释放已申请的网络资源，避免影响回滚后的实例。
         match ready {
             Ok(Ok(())) => {
                 let mut guard = self.driver.lock().await;
@@ -707,8 +740,8 @@ impl PluginRuntimeV4 {
         if let Some(handle) = handle {
             // 丢掉发送端让 driver 自己收尾，再等它结束；卡住就硬停。
             drop(handle.cmd_tx);
-            let abort_handle = handle.task.abort_handle();
-            if tokio::time::timeout(std::time::Duration::from_secs(5), handle.task)
+            let mut task = handle.task;
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
                 .await
                 .is_err()
             {
@@ -716,7 +749,9 @@ impl PluginRuntimeV4 {
                     "[plugin:{}] api level 4 driver did not stop in time; aborting",
                     self.name
                 );
-                abort_handle.abort();
+                // 等待旧实例释放预打开的目录句柄，再清理缓存或替换插件。
+                task.abort();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
             }
         }
     }
@@ -990,6 +1025,16 @@ async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level4_storage_import_is_optional() {
+        let engine = create_engine().unwrap();
+        let linker = PluginRuntimeV4::build_linker_for(&engine, 4).unwrap();
+        for wat in crate::api::host::storage::test_components("psys-host-v4") {
+            let component = Component::new(&engine, wat).unwrap();
+            linker.instantiate_pre(&component).unwrap();
+        }
+    }
 
     #[test]
     fn v5_linker_does_not_link_the_v4_socket_interface() {

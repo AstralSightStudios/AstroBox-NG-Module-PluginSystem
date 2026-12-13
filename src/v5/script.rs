@@ -132,7 +132,12 @@ impl ScriptRuntime {
         generation: u64,
     ) -> Result<DriverHandle> {
         let name = host_store.data().plugin_name().to_owned();
-        let (runner, pipe) = self.start(host_store.engine(), plugin_root, &name)?;
+        let (runner, pipe) = self.start(
+            host_store.engine(),
+            plugin_root,
+            &name,
+            host_store.data().storage.mounts(),
+        )?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let websockets = host_store.data().websockets();
@@ -170,15 +175,17 @@ impl ScriptRuntime {
         }
     }
 
-    fn start(
+    fn start<'a>(
         &self,
         engine: &Engine,
         plugin_root: &Path,
         name: &str,
+        mounts: impl Iterator<Item = (&'static str, &'a Path)>,
     ) -> Result<(impl Future<Output = Result<()>> + Send + 'static, Pipe)> {
         let (stdin, guest_stdin) = tokio::io::duplex(64 << 10);
         let (guest_stdout, stdout) = tokio::io::duplex(64 << 10);
         let mut wasi = WasiCtxBuilder::new();
+        // 解释器先加载内置引导脚本，再从插件包读取清单指定的入口。
         let entry = format!("/plugin/{}", self.entry);
         match self.kind {
             PluginRuntimeKind::JavaScript => {
@@ -197,6 +204,7 @@ impl ScriptRuntime {
             }
             PluginRuntimeKind::Component => unreachable!(),
         }
+        // 解释器和插件包只读，清单启用的存储目录可读写。
         wasi.preopened_dir(
             self.assets.dir.path(),
             "/astrobox-runtime",
@@ -205,6 +213,12 @@ impl ScriptRuntime {
         .map_err(anyhow::Error::from)?;
         wasi.preopened_dir(plugin_root, "/plugin", FsPerms::ReadOnly)
             .map_err(anyhow::Error::from)?;
+        for (guest, path) in mounts {
+            wasi.preopened_dir(path, guest, FsPerms::ReadWrite)
+                .map_err(anyhow::Error::from)
+                .with_context(|| format!("Failed to pre-open plugin directory {guest}"))?;
+        }
+        // 标准输入输出承载宿主调用，脚本日志由标准错误流单独转发。
         wasi.stdin(AsyncStdinStream::new(guest_stdin))
             .stdout(AsyncStdoutStream::new(64 << 10, guest_stdout))
             .stderr(PluginStdioStreamV4::new(
@@ -231,6 +245,7 @@ impl ScriptRuntime {
         let pre = linker
             .instantiate_pre(&self.assets.module)
             .map_err(anyhow::Error::from)?;
+        // 运行期间保留解释器资源，供脚本按需加载标准库。
         let assets = Arc::clone(&self.assets);
         let runner = async move {
             let _assets = assets;
@@ -557,7 +572,9 @@ mod tests {
         )
         .unwrap();
         let script = ScriptRuntime::new(&engine, kind, entry).unwrap();
-        let (runner, mut pipe) = script.start(&engine, root.path(), "script-test").unwrap();
+        let (runner, mut pipe) = script
+            .start(&engine, root.path(), "script-test", std::iter::empty())
+            .unwrap();
         let task = v4_runtime().spawn(async move {
             let result = runner.await;
             if let Err(error) = &result {

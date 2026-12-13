@@ -8,6 +8,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpView};
 
 use crate::plugin::PluginRegisterState;
+use crate::storage::PluginStorage;
 
 pub(crate) type HostVec<T> = wasmtime::component::__internal::Vec<T>;
 pub(crate) type HostString = wasmtime::component::__internal::String;
@@ -18,6 +19,7 @@ pub struct PluginCtx {
     http_ctx: WasiHttpCtx,
     app_handle: AppHandle,
     plugin_root: PathBuf,
+    pub(crate) storage: PluginStorage,
     register_state: Arc<PluginRegisterState>,
     plugin_name: String,
     permissions: Arc<Vec<String>>,
@@ -30,6 +32,7 @@ impl PluginCtx {
         wasi_ctx: WasiCtx,
         app_handle: AppHandle,
         plugin_root: PathBuf,
+        storage: PluginStorage,
         plugin_name: String,
         register_state: Arc<PluginRegisterState>,
         permissions: Arc<Vec<String>>,
@@ -41,6 +44,7 @@ impl PluginCtx {
             http_ctx: WasiHttpCtx::new(),
             app_handle,
             plugin_root,
+            storage,
             register_state,
             plugin_name,
             permissions,
@@ -114,10 +118,12 @@ pub(crate) mod event;
 mod i18n;
 pub(crate) mod interconnect;
 mod os;
+pub(crate) mod paths;
 pub(crate) mod permission;
 mod provider_callback;
 mod queue;
 mod register;
+pub(crate) mod storage;
 pub(crate) mod thirdpartyapp;
 pub(crate) mod timer;
 pub(crate) mod transport;
