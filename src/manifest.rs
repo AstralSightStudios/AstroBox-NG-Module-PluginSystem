@@ -13,6 +13,8 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_dirs: Option<bool>,
     pub name: String,             // 插件名称
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i18n: Option<serde_json::Value>,
     pub icon: String,             // 插件图标（路径）
     pub version: String,          // 插件版本
     pub description: String,      // 插件简介
