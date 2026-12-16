@@ -58,6 +58,21 @@ export function onHttpRequest(serverId, request, host) {
 
 **资源安装。** 资源清单可通过 `ext.pluginInstall` 选择接管安装的插件。请求包含 `requestId`、`resourceId`、`deviceAddr` 等字段，`data` 是资源作者提供的不可信 JSON **文本**。返回 `{ tag: 'queued' }` 表示已入队或安装；`{ tag: 'pass' }` 让宿主照常下载；`{ tag: 'redeem', val: '提示文字' }` 表示需要先核销；`{ tag: 'failed', val: '失败原因' }` 表示安装失败。完整类型见 [HTTP / CanopusConnect](../../wit/deps/astrobox-psys-host-v4.wit) 和[回调与安装记录](../../wit/deps/astrobox-psys-plugin-v4.wit)。
 
+### 安装「其它」资源和拖入的本地文件
+
+在 CreatorConsole 中选择「其它」后，作者必须使用插件清单中的原始 `name` 配置接管，并保留设备、版本。资源清单示例如下，正式包体可省略。
+
+```json
+{
+  "item": { "id": "com.example.atlas", "restype": "other" },
+  "ext": { "pluginInstall": { "plugin": "Atlas", "fallback": "block", "data": { "edition": "2026" } } }
+}
+```
+
+要同时处理拖入的文件，在**插件**的 `manifest.json` 中增加 `"install_extensions": ["atlas", "atlaspack"]`，并实现上面的安装回调。API Level 4 组件也可以使用该声明并导出 `resource-install`。扩展名取最后一段，忽略大小写，可带前导点，允许 1 到 32 个英文字母、数字、下划线或连字符。宿主保留内置格式。声明后会启用插件的存储目录，不能同时设置 `storage_dirs: false`。
+
+拖入时，宿主在已启用且已加载的安装插件中匹配，多个匹配时由用户选择。每个选中的设备收到一个 `provider === "LocalFile"`、`resourceType === "other"` 的请求。此时 `JSON.parse(request.data)` 包含原文件名 `fileName` 和沙箱路径 `path`，例如 `/cache/drop-xxxx.atlas`。只在本地文件请求中使用这个路径，校验文件内容，不要把文件名拼进路径。临时副本仅在处理期间有效，需要延后处理时请先自行复制。宿主不会把「其它」或本地插件格式交给内置安装器，返回 `pass` 会停止安装。
+
 ## 串行执行限制
 
 同一脚本实例一次只执行一个回调。当前回调或宿主调用没有结束时，后续 Web 请求、事件和类型化回调都不能进入这个实例。不要等待只能由同一插件下一次回调触发的操作。

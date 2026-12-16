@@ -126,6 +126,7 @@ pub mod manifest;
 pub mod plugin;
 pub mod provider_action_bridge;
 pub mod resource_install;
+mod file_install;
 pub mod storage;
 mod transport_runtime;
 mod v4;

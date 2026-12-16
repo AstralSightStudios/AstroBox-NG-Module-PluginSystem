@@ -350,15 +350,18 @@ impl PluginRuntimeV4 {
         };
 
         // 脚本没有组件导入表，文件目录由清单显式启用。
+        let mount_dirs = manifest
+            .storage_dirs
+            .or_else(|| (!manifest.install_extensions.is_empty()).then_some(true));
         match &program {
             Program::Component(component) => storage.configure_mounts(
-                manifest.storage_dirs,
+                mount_dirs,
                 component
                     .component_type()
                     .imports(&engine)
                     .map(|(name, _)| name),
             ),
-            Program::Script(_) => storage.configure_mounts(manifest.storage_dirs, std::iter::empty()),
+            Program::Script(_) => storage.configure_mounts(mount_dirs, std::iter::empty()),
         }
 
         Ok(Self {

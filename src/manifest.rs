@@ -12,6 +12,9 @@ pub struct PluginManifest {
     /// 启用 /data 和 /cache。未声明时按组件的存储接口导入决定。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_dirs: Option<bool>,
+    /// Custom local formats dispatched to the resource-install export.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub install_extensions: Vec<String>,
     pub name: String,             // 插件名称
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub i18n: Option<serde_json::Value>,
@@ -105,6 +108,17 @@ impl PluginManifest {
             ));
         }
 
+        if !self.install_extensions.is_empty() {
+            anyhow::ensure!(
+                self.api_level >= 4 && self.storage_dirs != Some(false),
+                "install_extensions requires API Level 4+ and cache access"
+            );
+            anyhow::ensure!(
+                self.install_extensions.iter().all(|ext| Self::valid_install_extension(ext)),
+                "invalid or reserved install_extensions entry"
+            );
+        }
+
         if self.api_level == 5 {
             anyhow::ensure!(
                 name == self.name && portable_segment(name),
@@ -143,6 +157,22 @@ impl PluginManifest {
         }
 
         Ok(())
+    }
+
+    fn valid_install_extension(value: &str) -> bool {
+        let ext = value.strip_prefix('.').unwrap_or(value);
+        (1..=32).contains(&ext.len()) && ext.bytes().all(|c|
+            c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            && !matches!(ext.to_ascii_lowercase().as_str(),
+                "abp" | "crpack" | "canopus" | "rpk" | "face" | "bin" | "zip" | "pkg" | "mwz" | "abtheme")
+    }
+
+    pub fn handles_install_file(&self, path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else { return false; };
+        self.install_extensions.iter().any(|value| {
+            Self::valid_install_extension(value) &&
+            value.strip_prefix('.').unwrap_or(value).eq_ignore_ascii_case(ext)
+        })
     }
 
     pub fn runtime_kind(&self) -> Result<PluginRuntimeKind> {
@@ -216,6 +246,24 @@ fn validate_v5_path(path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_drop_formats_are_exact_and_do_not_claim_builtin_types() {
+        let mut plugin: PluginManifest = serde_json::from_value(serde_json::json!({
+            "name": "Test", "icon": "", "version": "1", "description": "", "author": "", "website": "",
+            "entry": "main.wasm", "wasi_version": 2, "api_level": 4, "permissions": [],
+            "install_extensions": [".Demo", "abc"]
+        })).unwrap();
+        assert!(plugin.validate(Path::new("manifest.json")).is_ok());
+        assert!(plugin.handles_install_file(Path::new("my.file.DEMO")));
+        assert!(plugin.handles_install_file(Path::new("my.abc")));
+        assert!(!plugin.handles_install_file(Path::new(".demo")));
+        assert!(!plugin.handles_install_file(Path::new("x.demo.zip")));
+        for bad in ["*", "", ".", "a/b", ".ABP", "ZIP", "face"] {
+            plugin.install_extensions = vec![bad.into()];
+            assert!(plugin.validate(Path::new("manifest.json")).is_err());
+        }
+    }
 
     #[test]
     fn v5_paths_are_portable_relative_package_paths() {
