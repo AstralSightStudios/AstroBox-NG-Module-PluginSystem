@@ -254,3 +254,11 @@
 :where(.ab-v5-nav__page[data-ab-v5-exiting], .ab-v5-nav__page[data-ab-v5-entering]) {
   will-change: transform, opacity;
 }
+
+:where(.ab-v5-nav__page[data-ab-v5-entering], .ab-v5-nav__page[data-ab-v5-returning]) {
+  background-color: var(--_nav-bg);
+}
+
+:where(.ab-v5-nav__page[data-ab-v5-returning]) {
+  z-index: 2;
+}

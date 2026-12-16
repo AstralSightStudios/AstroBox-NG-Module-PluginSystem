@@ -68,6 +68,8 @@ function enableAnimations(document) {
     element.animate = (frames, timing) => {
       const animation = Object.assign(new EventTarget(), {
         element, frames, timing, canceled: false,
+        pause() { this.paused = true; },
+        play() { this.paused = false; },
         cancel() { this.canceled = true; this.dispatchEvent(new Event("cancel")); },
       });
       animations.push(animation);
@@ -277,4 +279,38 @@ test("navigation during page cleanup skips the superseded route", () => {
   assert.equal(intermediateMounts, 0);
   assert.equal(part("title").textContent, "final");
   unmount();
+});
+
+test("host back preview preserves the stack on cancel and continues from the last gesture frame", () => {
+  const { document, root } = fixture();
+  const { animations } = enableAnimations(document);
+  document.defaultView.__ASTROBOX_WEB_NAVIGATION__ = true;
+  const router = createRouter({ initialRoute: "home", routes: { home: {}, detail: {} } });
+  let progress;
+  const lifecycle = [];
+  const unmount = mountNavigation(root, router, {
+    web: { bindNavigation(_, update) { progress = update; return () => {}; } },
+    pages: {
+      home: () => ({ onShow: () => lifecycle.push("home") }),
+      detail: () => ({ onUnload: () => lifecycle.push("unload") }),
+    },
+  });
+  progress(.2);
+  assert.equal(animations.length, 0);
+  router.navigateTo("detail");
+  progress(.5);
+  assert.equal(animations.at(-1).currentTime, 110);
+  assert.equal(animations.at(-2).paused, true);
+  progress(0);
+  assert.equal(animations.at(-2).playbackRate, -1);
+  animations.at(-2).dispatchEvent(new Event("finish"));
+  assert.equal(animations.at(-2).canceled, true);
+  assert.equal(router.getSnapshot().current.name, "detail");
+  assert.deepEqual(lifecycle, ["home"]);
+  progress(.75);
+  router.navigateBack();
+  assert.equal(animations.at(-2).frames[0].transform, "translate3d(75%,0,0)");
+  assert.deepEqual(lifecycle, ["home", "unload", "home"]);
+  unmount();
+  assert.equal(animations.at(-1).canceled, true);
 });

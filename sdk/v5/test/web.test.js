@@ -224,3 +224,22 @@ test("exposes initial and updated safe-area insets and syncs CSS variables", (t)
   receive({ type: "safe-area", insets: { top: 48, right: 0, bottom: 0, left: 0 } });
   assert.deepEqual(changes, [{ top: 56, right: 16, bottom: 20, left: 16 }]);
 });
+
+test("back progress reaches only a bound nested route over the connected port", async t => {
+  const { client, ready, receive, toWindow } = setup(t);
+  window.__ASTROBOX_WEB_NAVIGATION__ = true;
+  const router = createRouter({ initialRoute: "home", routes: { home: {}, child: {} } });
+  const seen = [];
+  const unbind = client.bindNavigation(router, progress => seen.push(progress));
+  ready();
+  await client.ready;
+  receive({ type: "back-progress", progress: .3 });
+  router.navigateTo("child");
+  toWindow(wire({ type: "back-progress", progress: .5 }));
+  for (const progress of [-1, 2, "1", NaN, .6, 0]) receive({ type: "back-progress", progress });
+  assert.deepEqual(seen, [.6, 0]);
+  assert.equal(router.getSnapshot().current.name, "child");
+  receive({ type: "navigate-back" });
+  assert.equal(router.getSnapshot().current.name, "home");
+  unbind();
+});

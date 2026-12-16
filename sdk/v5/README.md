@@ -189,6 +189,8 @@ const unmount = mountNavigation(document.querySelector("#plugin"), router, {
 
 AstroBox 内的 v5 插件共用一条宿主顶栏。把已有的 `web` 客户端传给 `mountNavigation` 后，顶栏显示当前路由标题。详情页的返回键弹出插件栈，右侧胶囊提供插件详情、插件设置（如已启用）和关闭。自绘渲染器可直接调用 `web.bindNavigation(router)`，卸载时调用返回的取消绑定函数。使用旧版 SDK 打包的插件可以升级 SDK 并重打包接入这套顶栏。
 
+在 iOS 上从左边缘侧滑或在 Android 上使用预见式返回时，栈底由 AstroBox 收起整个插件。插件有上一页时，宿主将手势交给当前绑定的路由。使用新版 SDK 的 `mountNavigation` 和配套 CSS 可预览上一页，取消时保持原路由、滚动位置及页面生命周期，确认后只退一层。关闭 `animatePages` 或开启减少动态效果时仍可返回。自绘界面可以传入 `web.bindNavigation(router, progress => { ... })`，用 0 到 1 的进度渲染预览，收到 0 时撤销预览。提交由 SDK 调用 `router.navigateBack()`，回调中无需自行出栈。
+
 默认底栏在标签首页显示图标和文字。`tabIcons` 按路由名传入随包内联的图片，`selectedSrc` 可为选中态提供单独图标。只声明标签文字也可以使用。`tabBarAppearance.iconBackground: false` 关闭选中图标的底色，`tabBarAppearance.hoverBackground: false` 关闭鼠标悬停底色，两项可独立设置。键盘焦点提示仍可见。
 
 独立预览时 DOM 渲染器提供本地顶栏，`headerActions` 在预览顶栏右侧显示，进入 AstroBox 后则放在内容区的操作行。页面按钮加上 `ab-v5-nav__button` 即可使用默认样式，再加 `data-variant="primary"` 可突出主操作。

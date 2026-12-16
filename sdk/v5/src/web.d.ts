@@ -12,7 +12,11 @@ export interface SafeAreaInsets {
 export interface AstroboxWebClient {
   readonly ready: Promise<void>;
   /** Publish the current page title and accept host back actions. */
-  bindNavigation<Name extends string>(router: Router<Name>): () => void;
+  bindNavigation<Name extends string>(
+    router: Router<Name>,
+    /** 0 cancels the preview. A committed back changes the route stack. */
+    preview?: (progress: number) => void,
+  ): () => void;
   request<T = JsonValue>(method: string, payload?: JsonValue): Promise<T>;
   on<T = JsonValue>(topic: string, listener: (payload: T) => void): () => void;
   /** Read the current host safe-area insets in CSS pixels. */

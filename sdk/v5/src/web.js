@@ -102,6 +102,12 @@ export function connectAstroboxWeb({ timeoutMs = 30_000 } = {}) {
         clearTimeout(readyTimer);
         resolveReady();
         break;
+      case "back-progress":
+        if (navigation?.ready && navigation.router.getSnapshot().canGoBack &&
+            Number.isFinite(message.progress) && message.progress >= 0 && message.progress <= 1) {
+          navigation.preview?.(message.progress);
+        }
+        break;
       case "navigate-back":
         navigation?.router.navigateBack();
         break;
@@ -169,7 +175,7 @@ export function connectAstroboxWeb({ timeoutMs = 30_000 } = {}) {
 
   return {
     ready,
-    bindNavigation(router) {
+    bindNavigation(router, preview) {
       if (frame.__ASTROBOX_WEB_NAVIGATION__ !== true || closed) return () => {};
       navigation?.dispose();
       let last;
@@ -183,10 +189,12 @@ export function connectAstroboxWeb({ timeoutMs = 30_000 } = {}) {
       };
       const binding = {
         router,
+        preview,
         ready: false,
         dispose() {
           if (navigation !== binding) return;
           navigation = undefined;
+          preview?.(0);
           unsubscribe();
           if (binding.ready) {
             port.postMessage(wire({ type: "navigation-state", title: "", canGoBack: false }));
