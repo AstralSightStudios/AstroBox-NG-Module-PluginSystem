@@ -36,6 +36,30 @@ impl canopusconnect::HostWithStore<PluginCtxV4> for PluginCtxV4 {
         Ok(core::send(&device_addr, &module, to_core(payload)).await)
     }
 
+    async fn send_batch(
+        accessor: &Accessor<PluginCtxV4, Self>,
+        device_addr: String,
+        module: String,
+        payloads: Vec<canopusconnect::Payload>,
+    ) -> wasmtime::Result<Result<(), String>> {
+        if authorize(accessor, SEND_PERMISSION, &device_addr, &module)
+            .await
+            .is_none()
+        {
+            return Ok(Err("permission denied".into()));
+        }
+        let converted = payloads.into_iter().map(to_core).collect();
+        Ok(core::send_batch(&device_addr, &module, converted).await)
+    }
+
+    async fn max_payload_bytes(
+        _accessor: &Accessor<PluginCtxV4, Self>,
+        device_addr: String,
+        module: String,
+    ) -> wasmtime::Result<u32> {
+        Ok(core::max_binary_data_len(&device_addr, &module).await as u32)
+    }
+
     async fn listen(
         accessor: &Accessor<PluginCtxV4, Self>,
         device_addr: String,

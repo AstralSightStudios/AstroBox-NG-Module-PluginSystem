@@ -72,6 +72,8 @@ wasmtime_v4::component::bindgen!({
         "astrobox:psys-host-v4/notification.remove": async | store | trappable,
 
         "astrobox:psys-host-v4/canopusconnect.send": async | store | trappable,
+        "astrobox:psys-host-v4/canopusconnect.send-batch": async | store | trappable,
+        "astrobox:psys-host-v4/canopusconnect.max-payload-bytes": async | store | trappable,
         "astrobox:psys-host-v4/canopusconnect.listen": async | store | trappable,
         "astrobox:psys-host-v4/canopusconnect.unlisten": async | store | trappable,
 
