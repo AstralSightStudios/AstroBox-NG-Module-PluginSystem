@@ -147,7 +147,12 @@ fn valid_icon(icon: &str) -> bool {
 }
 
 fn valid_watchface_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().count() <= MAX_WATCHFACE_ID_CHARS && id.chars().all(|c| c.is_ascii_alphanumeric())
+    !id.is_empty()
+        && id.len() <= MAX_WATCHFACE_ID_CHARS
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && id.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
 /// 入队参数的检查与清洗；返回清洗后的（名字、说明、图标、设备、表盘 ID）。
@@ -182,7 +187,7 @@ fn clean_task(task: &queue::PackageInstallTask) -> Result<CleanTask, String> {
         Some(id) if matches!(task.res_type, queue::PackageType::Watchface) && valid_watchface_id(id) => {
             Some(id.to_string())
         }
-        Some(_) => return Err("watchface-id is only for watchfaces and must be 1-16 letters or digits".to_string()),
+        Some(_) => return Err("watchface-id is only for watchfaces and must be 1-16 ASCII letters, digits, '_' or '-'".to_string()),
         None => None,
     };
     Ok(CleanTask {
