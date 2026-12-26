@@ -21,14 +21,14 @@ tokio = { version = "1.54.1", features = [
     "io-util",
 ] }
 futures-util = "0.3.34"
-zip = "9.9.0"
+zip = "9.10.1"
 tempfile = "3.27.0"
 corelib = { path = "../core" }
 account = { path = "../account" }
 os_info = "3.15.0"
 sys-locale = "0.3.2"
 whoami = "2.1.3"
-rand = "0.10.4"
+rand = "0.10.5"
 chrono = "0.4.45"
 base64 = "0.23.1"
 pb = { path = "../pb" }
@@ -51,18 +51,18 @@ hex = "0.4.3"
 wasmtime-wasi-http = "=38.0.4"
 
 # API Level 4/5 共用现代运行时。Level 2/3 继续使用带 Android fiber 补丁的 38.x。
-wasmtime-v4 = { package = "wasmtime", version = "=51.0.1", features = [
+wasmtime-v4 = { package = "wasmtime", version = "=52.0.1", features = [
     "async",
     "component-model",
     "component-model-async",
     "pulley",
 ] }
-wasmtime-wasi-v4 = { package = "wasmtime-wasi", version = "=51.0.1", features = [
+wasmtime-wasi-v4 = { package = "wasmtime-wasi", version = "=52.0.1", features = [
     "p1",
     "p2",
     "p3",
 ] }
-wasmtime-wasi-http-v4 = { package = "wasmtime-wasi-http", version = "=51.0.1", features = [
+wasmtime-wasi-http-v4 = { package = "wasmtime-wasi-http", version = "=52.0.1", features = [
     "p2",
     "p3",
     "component-model-async",
@@ -82,13 +82,11 @@ rustls = { version = "0.23.48", default-features = false, features = ["ring", "s
 webpki-roots = "1.0.12"
 socket2 = { version = "0.6.5", features = ["all"] }
 
-# Platform shell compatibility exception: 2.12 selects Tao/Swift versions that
-# bypass our iOS patches; 2.13 also conflicts with Linux CEF's GTK 0.18.
-tauri = { version = "~2.11.3", default-features = false, features = ["rustls-tls"] }
-tauri-plugin-clipboard-manager = "~2.3.2"
-tauri-plugin-dialog = "~2.7.1"
-tauri-plugin-fs = "~2.5.1"
-tauri-plugin-opener = "~2.5.4"
+tauri = { version = "2.13.1", default-features = false, features = ["rustls-tls"] }
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-fs = "2.8.0"
+tauri-plugin-opener = "2.7.3"
 frontbridge = { path = "../frontbridge" }
 inappbrowser = { path = "../../plugins/inappbrowser" }
 url = "2.5.9"
@@ -97,4 +95,4 @@ url = "2.5.9"
 anyhow = "1.0.105"
 heck = "0.5"
 serde_json = "1.0.157"
-wit-parser = "=0.263.0"
+wit-parser = "=0.264.0"
