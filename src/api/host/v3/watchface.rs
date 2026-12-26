@@ -154,8 +154,7 @@ pub(crate) async fn set_current_watchface_impl(
             let mut system = world
                 .get_mut::<WatchfaceSystem>(entity)
                 .ok_or_else(|| anyhow!("Watchface system not found on {}", addr_for_error))?;
-            system.set_watchface(&watchface_id);
-            Ok(())
+            system.set_watchface(&watchface_id)
         })
         .ok_or_else(|| anyhow!("Device not found: {}", addr_for_error))?
     })

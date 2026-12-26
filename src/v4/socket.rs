@@ -417,9 +417,10 @@ pub(crate) fn validate_tls_options(
         store
     };
 
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    // Keep the ring provider to avoid pulling aws-lc-rs into mobile cross-compilation.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
     .with_safe_default_protocol_versions()
     .map_err(|err| format!("failed to configure TLS: {err}"))?
     .with_root_certificates(roots)

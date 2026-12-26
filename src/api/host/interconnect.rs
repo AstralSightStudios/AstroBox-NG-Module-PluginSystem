@@ -74,8 +74,7 @@ async fn dispatch_message(
             let mut system = world
                 .get_mut::<ThirdpartyAppSystem>(entity)
                 .ok_or_else(|| anyhow!("ThirdpartyApp system not found on {}", device_addr))?;
-            system.send_phone_message(&app_info, payload);
-            Ok(())
+            system.send_phone_message(&app_info, payload)
         })
         .ok_or_else(|| anyhow!("Device not found: {}", device_addr))?
     })

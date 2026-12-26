@@ -152,8 +152,7 @@ pub(crate) async fn launch_qa_raw(
             let mut system = world
                 .get_mut::<ThirdpartyAppSystem>(entity)
                 .ok_or_else(|| anyhow!("Thirdparty app system not found on {}", device_addr))?;
-            system.launch_app(&app_info, &page_name);
-            Ok(())
+            system.launch_app(&app_info, &page_name)
         })
         .ok_or_else(|| anyhow!("Device not found: {}", device_addr))?
     })

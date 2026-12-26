@@ -759,10 +759,6 @@ impl PluginRuntimeV4 {
         }
     }
 
-    pub(crate) async fn is_running(&self) -> bool {
-        self.driver.lock().await.is_some()
-    }
-
     pub(crate) fn web_html(&self) -> Option<&str> {
         self.web_html.as_deref()
     }
