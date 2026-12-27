@@ -74,17 +74,36 @@ pub(crate) async fn check_permission(
     operation: impl Into<String>,
     params: Value,
 ) -> bool {
+    const RETRY_DELAYS_MS: [u64; 2] = [200, 500];
     let operation = operation.into();
-    match request_permission(app_handle, operation.clone(), params).await {
-        Ok(granted) => granted,
-        Err(err) => {
-            log::warn!(
-                "[pluginsystem] permission request '{}' failed: {err}",
-                operation
-            );
-            false
+    let plugin = extract_plugin_name(&params).unwrap_or_else(|| "unknown".to_string());
+    for attempt in 0..=RETRY_DELAYS_MS.len() {
+        match request_permission(app_handle, operation.clone(), params.clone()).await {
+            Ok(granted) => return granted,
+            Err(err) => {
+                if attempt < RETRY_DELAYS_MS.len() {
+                    let delay_ms = RETRY_DELAYS_MS[attempt];
+                    log::warn!(
+                        "[plugin:{}] permission request '{}' transient bridge error (attempt {}/{}), retrying in {}ms: {err}",
+                        plugin,
+                        operation,
+                        attempt + 1,
+                        RETRY_DELAYS_MS.len() + 1,
+                        delay_ms,
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                } else {
+                    log::warn!(
+                        "[plugin:{}] permission request '{}' failed after {} attempts: {err}",
+                        plugin,
+                        operation,
+                        RETRY_DELAYS_MS.len() + 1,
+                    );
+                }
+            }
         }
     }
+    false
 }
 
 pub(crate) async fn check_permission_declared(
