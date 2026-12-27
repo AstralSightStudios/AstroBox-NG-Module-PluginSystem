@@ -52,7 +52,7 @@ pub struct RegisteredProviderDescriptor {
 const FRONT_STORAGE_GET_JSON_METHOD: &str = "host/storage/local/get_json";
 const FRONT_STORAGE_SET_JSON_METHOD: &str = "host/storage/local/set_json";
 const PLUGIN_DISABLED_STORAGE_KEY: &str = "astrobox.plugin.disabled_map";
-const MAX_PLUGIN_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_PLUGIN_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PLUGIN_PACKAGE_FILES: usize = 2048;
 const MAX_PLUGIN_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -765,18 +765,29 @@ impl PluginManager {
             .inspect_err(|err| log::error!("[plugin:{}] Failed to install: {err:#}", name))
     }
 
-    pub async fn add_from_abp(&mut self, _name: &str, path: &Path) -> Result<String> {
+    pub async fn add_from_abp<F>(
+        &mut self,
+        _name: &str,
+        path: &Path,
+        mut on_progress: F,
+    ) -> Result<String>
+    where
+        F: FnMut(f32) + Send,
+    {
         let package_raw = tokio::fs::read(path).await?;
-        if package_raw.len() > MAX_PLUGIN_PACKAGE_BYTES {
+        if (package_raw.len() as u64) > MAX_PLUGIN_PACKAGE_BYTES {
             return Err(anyhow!(
                 "plugin package is too large: {} bytes (limit {} bytes)",
                 package_raw.len(),
                 MAX_PLUGIN_PACKAGE_BYTES
             ));
         }
+        on_progress(0.1);
         let manifest = resolve_manifest_from_abp(&package_raw)?;
         let staging_dir = self.create_staging_dir(&manifest.name)?;
-        if let Err(err) = extract_abp_to_dir(&package_raw, &staging_dir) {
+        if let Err(err) =
+            extract_abp_to_dir(&package_raw, &staging_dir, |p| on_progress(0.1 + p * 0.8))
+        {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
@@ -786,6 +797,7 @@ impl PluginManager {
             .inspect_err(|err| {
                 log::error!("[plugin:{}] Failed to install: {err:#}", installed_name)
             })?;
+        on_progress(1.0);
         Ok(installed_name)
     }
 
@@ -1275,21 +1287,29 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn extract_abp_to_dir(package_raw: &[u8], destination: &Path) -> Result<()> {
+fn extract_abp_to_dir<F>(
+    package_raw: &[u8],
+    destination: &Path,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(f32),
+{
     fs::create_dir_all(destination)?;
     let reader = Cursor::new(package_raw);
     let mut archive = ZipArchive::new(reader)?;
-    if archive.len() > MAX_PLUGIN_PACKAGE_FILES {
+    let total = archive.len();
+    if total > MAX_PLUGIN_PACKAGE_FILES {
         return Err(anyhow!(
             "plugin package contains too many files: {} (limit {})",
-            archive.len(),
+            total,
             MAX_PLUGIN_PACKAGE_FILES
         ));
     }
     let mut seen_paths = HashSet::new();
     let mut unpacked_bytes = 0u64;
 
-    for i in 0..archive.len() {
+    for i in 0..total {
         let mut file = archive.by_index(i)?;
         let relative_path = file.mangled_name()?;
         let outpath = destination.join(&relative_path);
@@ -1329,6 +1349,10 @@ fn extract_abp_to_dir(package_raw: &[u8], destination: &Path) -> Result<()> {
             if let Some(mode) = file.unix_mode() {
                 fs::set_permissions(&outpath, fs::Permissions::from_mode(mode))?;
             }
+        }
+
+        if total > 0 {
+            on_progress((i + 1) as f32 / total as f32);
         }
     }
 
