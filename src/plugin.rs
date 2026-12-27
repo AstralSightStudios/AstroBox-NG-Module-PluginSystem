@@ -41,37 +41,49 @@ const PLUGIN_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(100);
 static NEXT_PLUGIN_GENERATION: AtomicU64 = AtomicU64::new(1);
 type EpochEngineEntry = (Engine, Weak<()>);
 
-static EPOCH_ENGINE_REGISTRY: OnceLock<StdMutex<Vec<EpochEngineEntry>>> = OnceLock::new();
+static EPOCH_ENGINE_REGISTRY: OnceLock<(StdMutex<Vec<EpochEngineEntry>>, std::sync::Condvar)> =
+    OnceLock::new();
 static EPOCH_TICKER_STARTED: OnceLock<()> = OnceLock::new();
 
-fn epoch_engine_registry() -> &'static StdMutex<Vec<EpochEngineEntry>> {
-    EPOCH_ENGINE_REGISTRY.get_or_init(|| StdMutex::new(Vec::new()))
+fn epoch_engine_registry() -> &'static (StdMutex<Vec<EpochEngineEntry>>, std::sync::Condvar) {
+    EPOCH_ENGINE_REGISTRY.get_or_init(|| (StdMutex::new(Vec::new()), std::sync::Condvar::new()))
 }
 
 fn register_epoch_engine(engine: &Engine) -> Arc<()> {
     let owner = Arc::new(());
-    epoch_engine_registry()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .push((engine.clone(), Arc::downgrade(&owner)));
+    let (lock, cv) = epoch_engine_registry();
+    {
+        let mut entries = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        entries.push((engine.clone(), Arc::downgrade(&owner)));
+        cv.notify_one();
+    }
 
     EPOCH_TICKER_STARTED.get_or_init(|| {
-        thread::spawn(|| {
-            loop {
-                thread::sleep(PLUGIN_EPOCH_TICK_INTERVAL);
-                let mut entries = epoch_engine_registry()
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                entries.retain(|(engine, owner)| {
-                    if owner.strong_count() == 0 {
-                        false
-                    } else {
-                        engine.increment_epoch();
-                        true
+        let _ = thread::Builder::new()
+            .name("astrobox-psys-epoch".into())
+            .spawn(|| {
+                let (lock, cv) = epoch_engine_registry();
+                loop {
+                    let mut entries = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    entries.retain(|(_, owner)| owner.strong_count() > 0);
+                    if entries.is_empty() {
+                        // 无插件运行时彻底休眠，零空载唤醒。
+                        drop(cv.wait(entries));
+                        continue;
                     }
-                });
-            }
-        });
+                    drop(entries);
+                    thread::sleep(PLUGIN_EPOCH_TICK_INTERVAL);
+                    let mut entries = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    entries.retain(|(engine, owner)| {
+                        if owner.strong_count() == 0 {
+                            false
+                        } else {
+                            engine.increment_epoch();
+                            true
+                        }
+                    });
+                }
+            });
     });
 
     owner
@@ -506,8 +518,8 @@ struct PrecompiledRecord {
     engine_hash: u64,
 }
 
-#[cfg(target_os = "ios")]
-fn configure_engine(config: &mut Config) -> Result<()> {
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn configure_pulley_interpreter(config: &mut Config, reason: &str) -> Result<()> {
     let pulley_triple = if cfg!(target_pointer_width = "32") {
         if cfg!(target_endian = "big") {
             "pulley32be"
@@ -521,26 +533,115 @@ fn configure_engine(config: &mut Config) -> Result<()> {
     };
 
     config.target(pulley_triple).with_context(|| {
-        format!("failed to select Wasmtime interpreter target `{pulley_triple}` for iOS with moving memories")
+        format!(
+            "failed to select Wasmtime interpreter target `{pulley_triple}` ({reason}) with moving memories"
+        )
     })?;
 
-    const RESERVE: u64 = 128 << 20; // 128 MiB
+    log::info!(
+        "[pluginsystem::legacy] Wasmtime 38 configured for Pulley interpreter `{pulley_triple}` ({reason})"
+    );
+    Ok(())
+}
 
+#[cfg(target_os = "android")]
+pub(crate) fn android_supports_jit_membarrier() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        const MEMBARRIER_CMD_QUERY: libc::c_int = 0;
+        const MEMBARRIER_CMD_GLOBAL: libc::c_int = 1 << 0;
+        const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: libc::c_int = 1 << 5;
+        const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: libc::c_int = 1 << 6;
+
+        let mask = unsafe {
+            libc::syscall(libc::SYS_membarrier, MEMBARRIER_CMD_QUERY, 0 as libc::c_int)
+        };
+        if mask <= 0 {
+            let err = std::io::Error::last_os_error();
+            log::warn!(
+                "[pluginsystem] Android membarrier QUERY unsupported (ret={mask}, err={err}); using Pulley interpreter mode"
+            );
+            return false;
+        }
+        let mask = mask as libc::c_int;
+        let has_sync_core = (mask & MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE) != 0
+            && (mask & MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) != 0;
+        let has_global = (mask & MEMBARRIER_CMD_GLOBAL) != 0;
+        if !has_sync_core && !has_global {
+            log::warn!(
+                "[pluginsystem] Android membarrier mask=0x{mask:x} lacks SYNC_CORE/GLOBAL; using Pulley interpreter mode"
+            );
+            return false;
+        }
+        if has_sync_core {
+            let reg = unsafe {
+                libc::syscall(
+                    libc::SYS_membarrier,
+                    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+                    0 as libc::c_int,
+                )
+            };
+            if reg != 0 && !has_global {
+                let err = std::io::Error::last_os_error();
+                log::warn!(
+                    "[pluginsystem] Android membarrier SYNC_CORE register failed ({err}) and no GLOBAL fallback; using Pulley interpreter mode"
+                );
+                return false;
+            }
+        }
+        log::info!(
+            "[pluginsystem] Android membarrier probe passed (mask=0x{mask:x}); JIT mode enabled"
+        );
+        true
+    })
+}
+
+#[cfg(target_os = "ios")]
+fn configure_engine(config: &mut Config) -> Result<()> {
+    configure_pulley_interpreter(config, "iOS runtime")?;
+
+    const RESERVE: u64 = 128 << 20; // 128 MiB
     config
         .memory_may_move(true)
         .memory_reservation(RESERVE)
         .memory_reservation_for_growth(RESERVE);
 
-    log::info!(
-        "Detected iOS runtime; Wasmtime configured for interpreter mode via target `{pulley_triple}` with moving memories"
-    );
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn configure_engine(config: &mut Config) -> Result<()> {
+    if !android_supports_jit_membarrier() {
+        configure_pulley_interpreter(config, "Android kernel lacks membarrier pipeline flush")?;
+    }
+
+    // 移动端统一收敛线性内存虚拟预留，避免默认 4GiB 预留拉高地址空间压力。
+    const RESERVE: u64 = 128 << 20; // 128 MiB
+    config
+        .memory_may_move(true)
+        .memory_reservation(RESERVE)
+        .memory_reservation_for_growth(RESERVE);
 
     Ok(())
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn configure_engine(_config: &mut Config) -> Result<()> {
     Ok(())
+}
+
+fn shared_legacy_engine() -> Result<(Engine, Arc<()>)> {
+    type RegisteredEngine = (Engine, Arc<()>);
+    static ENGINE: OnceLock<Result<RegisteredEngine, String>> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| {
+            let engine = create_engine().map_err(|error| format!("{error:#}"))?;
+            let owner = register_epoch_engine(&engine);
+            Ok((engine, owner))
+        })
+        .as_ref()
+        .cloned()
+        .map_err(|error| anyhow::anyhow!(error.clone()))
 }
 
 impl PrecompiledIndex {
@@ -933,8 +1034,9 @@ impl PluginRuntime {
                 Arc::clone(&permissions),
             )?))
         } else {
-            log::info!("[plugin:{}] Creating wasmtime engine...", plugin_name);
-            let engine = create_engine()?;
+            let load_started = Instant::now();
+            log::info!("[plugin:{}] Acquiring shared wasmtime 38 engine...", plugin_name);
+            let (engine, epoch_owner) = shared_legacy_engine()?;
 
             log::info!("[plugin:{}] Ensuring precompiled component...", plugin_name);
             let artifact_path = ensure_precompiled_component(&engine, path, manifest, &entry_path)?;
@@ -948,8 +1050,13 @@ impl PluginRuntime {
                     .imports(&engine)
                     .map(|(name, _)| name),
             );
+            log::info!(
+                "[plugin:{}] Ready (api_level={}, elapsed={}ms)",
+                plugin_name,
+                manifest.api_level,
+                load_started.elapsed().as_millis()
+            );
 
-            let epoch_owner = register_epoch_engine(&engine);
             Backend::Legacy(Arc::new(LegacyBackend {
                 engine,
                 component,

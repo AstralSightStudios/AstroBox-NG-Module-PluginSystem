@@ -227,10 +227,11 @@ pub fn init(dir: PathBuf, app_handle: AppHandle) -> Result<()> {
 
     std::thread::spawn(move || {
         log::info!("Building multi_thread plugin runtime...");
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+        rt_builder.thread_name("astrobox-psys").enable_all();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        rt_builder.worker_threads(2);
+        let runtime = match rt_builder.build() {
             Ok(rt) => rt,
             Err(e) => {
                 log::error!("Failed to build runtime: {e}");

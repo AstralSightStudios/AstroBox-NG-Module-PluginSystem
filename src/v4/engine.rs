@@ -18,46 +18,57 @@ const PLUGIN_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 type EpochEngineEntry = (Engine, Weak<()>);
 
-static EPOCH_ENGINE_REGISTRY: OnceLock<StdMutex<Vec<EpochEngineEntry>>> = OnceLock::new();
+static EPOCH_ENGINE_REGISTRY: OnceLock<(StdMutex<Vec<EpochEngineEntry>>, std::sync::Condvar)> =
+    OnceLock::new();
 static EPOCH_TICKER_STARTED: OnceLock<()> = OnceLock::new();
 
-fn epoch_engine_registry() -> &'static StdMutex<Vec<EpochEngineEntry>> {
-    EPOCH_ENGINE_REGISTRY.get_or_init(|| StdMutex::new(Vec::new()))
+fn epoch_engine_registry() -> &'static (StdMutex<Vec<EpochEngineEntry>>, std::sync::Condvar) {
+    EPOCH_ENGINE_REGISTRY.get_or_init(|| (StdMutex::new(Vec::new()), std::sync::Condvar::new()))
 }
 
 /// 把引擎登记进 epoch 心跳；返回值的生命周期决定登记何时失效。
 pub(crate) fn register_epoch_engine(engine: &Engine) -> Arc<()> {
     let owner = Arc::new(());
-    epoch_engine_registry()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .push((engine.clone(), Arc::downgrade(&owner)));
+    let (lock, cv) = epoch_engine_registry();
+    {
+        let mut entries = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        entries.push((engine.clone(), Arc::downgrade(&owner)));
+        cv.notify_one();
+    }
 
     EPOCH_TICKER_STARTED.get_or_init(|| {
-        thread::spawn(|| {
-            loop {
-                thread::sleep(PLUGIN_EPOCH_TICK_INTERVAL);
-                let mut entries = epoch_engine_registry()
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                entries.retain(|(engine, owner)| {
-                    if owner.strong_count() == 0 {
-                        false
-                    } else {
-                        engine.increment_epoch();
-                        true
+        let _ = thread::Builder::new()
+            .name("astrobox-psys-v4-epoch".into())
+            .spawn(|| {
+                let (lock, cv) = epoch_engine_registry();
+                loop {
+                    let mut entries = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    entries.retain(|(_, owner)| owner.strong_count() > 0);
+                    if entries.is_empty() {
+                        // 无插件运行时彻底休眠，零空载唤醒。
+                        drop(cv.wait(entries));
+                        continue;
                     }
-                });
-            }
-        });
+                    drop(entries);
+                    thread::sleep(PLUGIN_EPOCH_TICK_INTERVAL);
+                    let mut entries = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                    entries.retain(|(engine, owner)| {
+                        if owner.strong_count() == 0 {
+                            false
+                        } else {
+                            engine.increment_epoch();
+                            true
+                        }
+                    });
+                }
+            });
     });
 
     owner
 }
 
-#[cfg(target_os = "ios")]
-fn configure_platform(config: &mut Config) -> Result<()> {
-    // iOS 不允许 JIT，走 Pulley 解释器；与 Level 2/3 的处理一致。
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn configure_pulley_interpreter(config: &mut Config, reason: &str) -> Result<()> {
     let pulley_triple = if cfg!(target_pointer_width = "32") {
         if cfg!(target_endian = "big") {
             "pulley32be"
@@ -76,25 +87,46 @@ fn configure_platform(config: &mut Config) -> Result<()> {
         .map_err(anyhow::Error::from)
         .with_context(|| {
             format!(
-                "failed to select Wasmtime interpreter target `{pulley_triple}` for iOS with moving memories"
+                "failed to select Wasmtime interpreter target `{pulley_triple}` ({reason}) with moving memories"
             )
         })?;
 
-    const RESERVE: u64 = 128 << 20; // 128 MiB
+    log::info!(
+        "[pluginsystem::v4] wasmtime 52 configured for Pulley interpreter `{pulley_triple}` ({reason})"
+    );
+    Ok(())
+}
 
+#[cfg(target_os = "ios")]
+fn configure_platform(config: &mut Config) -> Result<()> {
+    // iOS 不允许 JIT，走 Pulley 解释器；与 Level 2/3 的处理一致。
+    configure_pulley_interpreter(config, "iOS runtime")?;
+
+    const RESERVE: u64 = 128 << 20; // 128 MiB
     config
         .memory_may_move(true)
         .memory_reservation(RESERVE)
         .memory_reservation_for_growth(RESERVE);
 
-    log::info!(
-        "[pluginsystem::v4] iOS detected; wasmtime 51 configured for interpreter mode via target `{pulley_triple}`"
-    );
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn configure_platform(config: &mut Config) -> Result<()> {
+    if !crate::plugin::android_supports_jit_membarrier() {
+        configure_pulley_interpreter(config, "Android kernel lacks membarrier pipeline flush")?;
+    }
+
+    const RESERVE: u64 = 128 << 20; // 128 MiB
+    config
+        .memory_may_move(true)
+        .memory_reservation(RESERVE)
+        .memory_reservation_for_growth(RESERVE);
 
     Ok(())
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn configure_platform(_config: &mut Config) -> Result<()> {
     Ok(())
 }

@@ -43,7 +43,9 @@ use crate::v4::bindings_canopusconnect::PsysPluginCanopusconnectExport;
 use crate::v4::bindings_http::PsysPluginHttpExport;
 use crate::v4::bindings_resource_install::PsysPluginResourceInstallExport;
 use crate::v4::ctx::PluginCtxV4;
-use crate::v4::engine::{PLUGIN_EPOCH_TICKS_PER_CALL, create_engine, register_epoch_engine};
+use crate::v4::engine::PLUGIN_EPOCH_TICKS_PER_CALL;
+#[cfg(test)]
+use crate::v4::engine::create_engine;
 use crate::v4::http_server::{HttpDispatch, HttpServerRegistry};
 use crate::v4::socket::{SocketDispatch, SocketRegistry};
 use crate::v4::stdio::PluginStdioStreamV4;
@@ -61,9 +63,11 @@ const PRECOMPILE_INDEX_FILE: &str = "precompiled-index-v4.json";
 pub(crate) fn v4_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .thread_name("astrobox-psys-v4")
-            .enable_all()
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.thread_name("astrobox-psys-v4").enable_all();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        builder.worker_threads(2);
+        builder
             .build()
             .expect("failed to build the API level 4 plugin runtime")
     })
@@ -195,16 +199,31 @@ fn load_precompiled_component(
     engine: &wasmtime::Engine,
     artifact_path: &Path,
 ) -> Result<Component> {
-    // 与 Level 2/3 同样的理由：Windows 上从字节加载，避免占着 .cwasm 的句柄导致
-    // 热重载改名失败。
-    let artifact = fs::read(artifact_path).with_context(|| {
-        format!(
-            "Failed to read precompiled plugin component: {}",
-            artifact_path.display()
-        )
-    })?;
+    // Windows 上从字节加载，避免 mmap 占着 .cwasm4 句柄导致热重载改名失败；
+    // 非 Windows（含 Android/iOS/macOS/Linux）直接 mmap，大幅降低常驻堆内存。
+    #[cfg(target_os = "windows")]
+    {
+        let artifact = fs::read(artifact_path).with_context(|| {
+            format!(
+                "Failed to read precompiled plugin component: {}",
+                artifact_path.display()
+            )
+        })?;
+        unsafe {
+            Component::deserialize(engine, artifact)
+                .map_err(anyhow::Error::from)
+                .with_context(|| {
+                    format!(
+                        "Failed to load precompiled plugin component: {}",
+                        artifact_path.display()
+                    )
+                })
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
     unsafe {
-        Component::deserialize(engine, artifact)
+        Component::deserialize_file(engine, artifact_path)
             .map_err(anyhow::Error::from)
             .with_context(|| {
                 format!(
@@ -297,14 +316,10 @@ impl PluginRuntimeV4 {
             ));
         }
 
-        // Level 5 的组件与脚本共用宿主引擎，组件在加载时校验接口。
-        let (engine, epoch_owner) = if manifest.api_level == 5 {
-            v5::engine()?
-        } else {
-            let engine = create_engine()?;
-            let owner = register_epoch_engine(&engine);
-            (engine, owner)
-        };
+        // Level 4 与 Level 5 共用同一份 wasmtime 52 宿主引擎，避免每个插件各建一份
+        // Engine 造成内存膨胀和重复的 epoch 注册。
+        let load_started = std::time::Instant::now();
+        let (engine, epoch_owner) = v5::engine()?;
         let (program, web_html) = if manifest.api_level == 5 {
             let entry_path = v5::package_file(path, &manifest.entry)?;
             let program = match manifest.runtime_kind()? {
@@ -363,6 +378,17 @@ impl PluginRuntimeV4 {
             ),
             Program::Script(_) => storage.configure_mounts(mount_dirs, std::iter::empty()),
         }
+
+        log::info!(
+            "[plugin:{}] Ready (api_level={}, kind={}, elapsed={}ms)",
+            manifest.name,
+            manifest.api_level,
+            match &program {
+                Program::Component(_) => "component",
+                Program::Script(_) => "script",
+            },
+            load_started.elapsed().as_millis()
+        );
 
         Ok(Self {
             name: manifest.name.clone(),
