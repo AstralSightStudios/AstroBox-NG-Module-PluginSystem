@@ -10,7 +10,7 @@
   --_nav-selected: var(--ab-v5-nav-selected, #f2f2f2);
   --_nav-gutter: var(--ab-v5-nav-gutter, 12px);
   --_nav-header-side: var(--ab-v5-nav-header-side, clamp(44px, 20%, 112px));
-  --_nav-font: -apple-system, BlinkMacSystemFont, "SF Pro", "PingFang SC", Geist, Inter, system-ui, sans-serif;
+  --_nav-font: -apple-system, BlinkMacSystemFont, "SF Pro", "PingFang SC", "Linoval Sans Latin", system-ui, sans-serif;
   color-scheme: light dark;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
